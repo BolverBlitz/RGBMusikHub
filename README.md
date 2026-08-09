@@ -8,7 +8,8 @@ RGBMusikHub analysiert den Windows-Systemton in Echtzeit und rendert musikreakti
 - mehrere WLED-Controller und mehrere GPIO-Ausgänge pro Controller über UDP Realtime DRGB/DRGBW
 - frei zeichnbare 2D-Polylinien mit physischem LED-Index und Richtung
 - Gruppen über ganze Strips oder Teilbereiche
-- Amplitude, logarithmisches Frequenzspektrum und chromatisches Noteflow
+- Amplitude, logarithmisches Frequenzspektrum, chromatisches Noteflow und adaptive Bass-/Drum-Erkennung
+- Bass-Spektralfluss und Drum-Pulse über den ganzen Strip sowie percussion-gesteuerte Flow-Partikel
 - RGBW-Weißextraktion, Gradienten, Filter, Glättung und Live-Vorschau
 - mehrere Layouts und Presets, JSON-Import/-Export und Benutzer-Autostart
 

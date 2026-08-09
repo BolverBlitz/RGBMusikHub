@@ -20,6 +20,7 @@ describe('effect defaults', () => {
       expect(effect.note_colors).toHaveLength(12)
       expect(effect.onset_threshold).toBeGreaterThan(0)
       expect(effect.analyzer).toBe('adaptive_fft')
+      expect(effect.trigger).toBe('notes')
     }
   })
 
@@ -29,6 +30,16 @@ describe('effect defaults', () => {
     if (effect.type === 'color_chord') {
       expect(effect.note_colors).toHaveLength(12)
       expect(effect.peak_threshold).toBeCloseTo(.24)
+    }
+  })
+
+  it('creates a full-strip percussion effect with automatic balanced defaults', () => {
+    const effect = makeEffect('percussion')
+    expect(effect.type).toBe('percussion')
+    if (effect.type === 'percussion') {
+      expect(effect.target).toBe('both')
+      expect(effect.color_style).toBe('solid')
+      expect(effect.solid_color).toEqual([255, 70, 15])
     }
   })
 

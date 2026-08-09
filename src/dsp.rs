@@ -9,6 +9,12 @@ pub const FFT_SIZE: usize = 4096;
 pub struct AudioSnapshot {
     pub level: f32,
     pub onset_strength: f32,
+    pub bass_confidence: f32,
+    pub drum_confidence: f32,
+    pub bass_strength: f32,
+    pub drum_strength: f32,
+    pub bass_event_id: u64,
+    pub drum_event_id: u64,
     pub sample_rate: u32,
     pub spectrum: Vec<f32>,
     pub chroma: [f32; 12],
@@ -16,6 +22,571 @@ pub struct AudioSnapshot {
     pub colorchord_chroma: [f32; 12],
     pub colorchord_notes: Vec<u8>,
     pub event_id: u64,
+}
+
+const PERCUSSION_FFT_SIZE: usize = 1024;
+const PERCUSSION_HOP_SIZE: usize = 256;
+
+// One-hop confirmation adds about 5.3 ms at common sample rates. It is short
+// enough for live rendering, but exposes whether a transient settles into a
+// sub-bass body or develops the persistent overtones of a pitched instrument.
+struct PendingBassCandidate {
+    strength: f32,
+    bass_power: f32,
+    bass_flux: f32,
+    overtone_ratio: f32,
+}
+
+// Causal, band-limited SuperFlux detector. The analysis frame is only about
+// 21 ms long; zero padding refines the frequency grid without adding latency.
+struct BassFluxDetector {
+    sample_rate: u32,
+    frame_size: usize,
+    hop_size: usize,
+    fft: Arc<dyn rustfft::Fft<f32>>,
+    fft_buffer: Vec<Complex<f32>>,
+    window: Vec<f32>,
+    buffer: Vec<f32>,
+    current_log_spectrum: Vec<f32>,
+    previous_log_spectrum: Vec<f32>,
+    flux_floor: f32,
+    flux_deviation: f32,
+    energy_floor: f32,
+    previous_flux: f32,
+    previous_bass_power: f32,
+    initialized: bool,
+    armed: bool,
+    pending: Option<PendingBassCandidate>,
+    cooldown_hops: usize,
+    confidence: f32,
+}
+
+struct FastOnsetDetector {
+    fast_energy: f32,
+    baseline: f32,
+    fast_alpha: f32,
+    baseline_attack_alpha: f32,
+    baseline_release_alpha: f32,
+    candidate_samples: usize,
+    cooldown_samples: usize,
+    confidence: f32,
+}
+
+impl FastOnsetDetector {
+    fn new(sample_rate: u32) -> Self {
+        let fs = sample_rate.max(1) as f32;
+        let alpha_for_tau = |tau_seconds: f32| 1.0 - (-1.0 / (fs * tau_seconds)).exp();
+        Self {
+            fast_energy: 0.0,
+            baseline: 0.0,
+            fast_alpha: alpha_for_tau(0.0015),
+            baseline_attack_alpha: alpha_for_tau(0.080),
+            baseline_release_alpha: alpha_for_tau(0.030),
+            candidate_samples: 0,
+            cooldown_samples: 0,
+            confidence: 0.0,
+        }
+    }
+
+    fn process(&mut self, samples: &[f32], sample_rate: u32, threshold: f32) -> Option<f32> {
+        let mut emitted: Option<f32> = None;
+        let hold_samples = ((sample_rate as f32 * 0.0015).round() as usize).max(1);
+        let cooldown = ((sample_rate as f32 * 0.035).round() as usize).max(1);
+        let threshold = threshold.clamp(0.05, 1.0);
+
+        for &sample in samples {
+            if self.cooldown_samples > 0 {
+                self.cooldown_samples -= 1;
+            }
+
+            let energy = sample * sample;
+            self.fast_energy += (energy - self.fast_energy) * self.fast_alpha;
+
+            let alpha = if self.fast_energy > self.baseline {
+                self.baseline_attack_alpha
+            } else {
+                self.baseline_release_alpha
+            };
+            self.baseline += (self.fast_energy - self.baseline) * alpha;
+
+            let rms = self.fast_energy.sqrt();
+            let rise_ratio = self.fast_energy / (self.baseline + 1.0e-9);
+            let strength = ((rise_ratio - 1.55) / 4.5).clamp(0.0, 1.0);
+            let candidate = rms >= 0.0015 && rise_ratio >= 1.75 && strength >= threshold;
+
+            if candidate {
+                self.candidate_samples += 1;
+            } else {
+                self.candidate_samples = 0;
+            }
+
+            if self.candidate_samples >= hold_samples && self.cooldown_samples == 0 {
+                emitted = Some(emitted.unwrap_or(0.0).max(strength));
+                self.cooldown_samples = cooldown;
+                self.candidate_samples = 0;
+            }
+
+            self.confidence = strength.max(self.confidence * 0.9992);
+        }
+
+        emitted
+    }
+}
+
+impl BassFluxDetector {
+    fn new(sample_rate: u32) -> Self {
+        // 1024 samples at 48 kHz = 21.3 ms. Scaling the power-of-two frame
+        // keeps the same time resolution at 96 kHz and other common rates.
+        let target_frame = (sample_rate.max(1) as f32 * (1024.0 / 48_000.0)).round() as usize;
+        let frame_size = target_frame.next_power_of_two().clamp(512, 4096);
+        let fft_size = frame_size * 2;
+        let hop_size = (sample_rate.max(1) as f32 * (256.0 / 48_000.0))
+            .round()
+            .max(1.0) as usize;
+        let mut planner = FftPlanner::new();
+
+        Self {
+            sample_rate,
+            frame_size,
+            hop_size,
+            fft: planner.plan_fft_forward(fft_size),
+            fft_buffer: vec![Complex::new(0.0, 0.0); fft_size],
+            window: (0..frame_size)
+                .map(|index| {
+                    0.5 - 0.5
+                        * (std::f32::consts::TAU * index as f32 / (frame_size - 1) as f32).cos()
+                })
+                .collect(),
+            buffer: Vec::with_capacity(frame_size * 2),
+            current_log_spectrum: vec![0.0; fft_size / 2],
+            previous_log_spectrum: vec![0.0; fft_size / 2],
+            flux_floor: 0.0,
+            flux_deviation: 0.0,
+            energy_floor: 0.0,
+            previous_flux: 0.0,
+            previous_bass_power: 0.0,
+            initialized: false,
+            armed: true,
+            pending: None,
+            cooldown_hops: 0,
+            confidence: 0.0,
+        }
+    }
+
+    fn push(&mut self, samples: &[f32]) -> Option<f32> {
+        let mut emitted_strength: Option<f32> = None;
+        self.buffer.extend_from_slice(samples);
+        while self.buffer.len() >= self.frame_size {
+            if let Some(strength) = self.analyze_frame() {
+                emitted_strength = Some(emitted_strength.unwrap_or(0.0).max(strength));
+            }
+            self.buffer.drain(..self.hop_size);
+        }
+        emitted_strength
+    }
+
+    fn analyze_frame(&mut self) -> Option<f32> {
+        self.fft_buffer.fill(Complex::new(0.0, 0.0));
+        for (((sample, weight), output), log_magnitude) in self.buffer[..self.frame_size]
+            .iter()
+            .zip(&self.window)
+            .zip(&mut self.fft_buffer[..self.frame_size])
+            .zip(&mut self.current_log_spectrum[..self.frame_size])
+        {
+            *output = Complex::new(sample * weight, 0.0);
+            *log_magnitude = 0.0;
+        }
+        self.fft.process(&mut self.fft_buffer);
+
+        let hz_per_bin = self.sample_rate.max(1) as f32 / self.fft_buffer.len() as f32;
+        let last_bin = ((4_000.0 / hz_per_bin).ceil() as usize)
+            .min(self.current_log_spectrum.len().saturating_sub(3));
+        let magnitude_scale = 4.0 / self.frame_size as f32;
+        for bin in 1..=last_bin {
+            let magnitude = self.fft_buffer[bin].norm() * magnitude_scale;
+            self.current_log_spectrum[bin] = (1.0 + magnitude * 64.0).ln();
+        }
+
+        let mut flux_sum = [0.0f32; 4];
+        let mut power_sum = [0.0f32; 4];
+        let mut bins = [0usize; 4];
+        let mut low_peak_power = 0.0f32;
+        let mut low_peak_hz = 0.0f32;
+        for bin in 1..=last_bin {
+            let hz = bin as f32 * hz_per_bin;
+            let band = if (28.0..82.0).contains(&hz) {
+                Some(0)
+            } else if (82.0..170.0).contains(&hz) {
+                Some(1)
+            } else if (170.0..350.0).contains(&hz) {
+                Some(2)
+            } else if (350.0..4_000.0).contains(&hz) {
+                Some(3)
+            } else {
+                None
+            };
+            let Some(band) = band else { continue };
+
+            // SuperFlux reference: a local maximum in the previous spectrum
+            // suppresses vibrato and small pitch movements.
+            let reference = self.previous_log_spectrum[bin.saturating_sub(2)..=bin + 2]
+                .iter()
+                .copied()
+                .fold(0.0, f32::max);
+            flux_sum[band] += (self.current_log_spectrum[bin] - reference).max(0.0);
+            let magnitude = self.fft_buffer[bin].norm() * magnitude_scale;
+            let power = magnitude * magnitude;
+            power_sum[band] += power;
+            if hz < 250.0 && power > low_peak_power {
+                low_peak_power = power;
+                low_peak_hz = hz;
+            }
+            bins[band] += 1;
+        }
+        for band in 0..4 {
+            flux_sum[band] /= bins[band].max(1) as f32;
+        }
+
+        let bass_flux = flux_sum[0] * 0.58 + flux_sum[1] * 0.42;
+        let reference_flux = flux_sum[2] * 0.70 + flux_sum[3] * 0.30;
+        let bass_power = power_sum[0] + power_sum[1];
+        let total_power = bass_power + power_sum[2] + power_sum[3];
+        let bass_rms = (bass_power * 0.5).sqrt();
+        let bass_share = bass_power / (total_power + 1.0e-12);
+        let bass_guard_share = bass_power / (bass_power + power_sum[2] + 1.0e-12);
+        let flux_share = bass_flux / (bass_flux + reference_flux * 0.65 + 1.0e-9);
+        let mut overtone_power = 0.0f32;
+        if low_peak_hz > 0.0 {
+            for bin in 1..=last_bin {
+                let hz = bin as f32 * hz_per_bin;
+                if hz < low_peak_hz * 1.5 || hz > 2_000.0 {
+                    continue;
+                }
+                let magnitude = self.fft_buffer[bin].norm() * magnitude_scale;
+                let power = magnitude * magnitude;
+                let harmonic = (hz / low_peak_hz).round();
+                let distance = (hz - harmonic * low_peak_hz).abs();
+                if harmonic >= 2.0 && distance <= hz_per_bin * 0.55 {
+                    overtone_power += power;
+                }
+            }
+        }
+        let overtone_ratio = overtone_power / (bass_power + 1.0e-12);
+
+        let onset_excess = (bass_flux - self.flux_floor - self.flux_deviation * 0.70).max(0.0);
+        let onset_scale = self.flux_floor * 0.30 + self.flux_deviation * 2.5 + 0.002;
+        let onset_score = (onset_excess / onset_scale).clamp(0.0, 1.0);
+        let relative_energy = bass_power / (self.energy_floor + 1.0e-10);
+        let energy_score = (((relative_energy - 1.25) / 5.0).clamp(0.0, 1.0) * 0.65
+            + ((bass_rms - 0.0015) / 0.035).clamp(0.0, 1.0) * 0.35)
+            .clamp(0.0, 1.0);
+        let distribution_score = ((bass_share - 0.07) / 0.38).clamp(0.0, 1.0);
+        let flux_distribution_score = ((flux_share - 0.20) / 0.65).clamp(0.0, 1.0);
+        let guard_score = ((bass_guard_share - 0.50) / 0.25).clamp(0.0, 1.0);
+        let strength = (onset_score
+            * (0.35 + energy_score * 0.65)
+            * (0.20 + distribution_score * 0.80)
+            * (0.20 + flux_distribution_score * 0.80)
+            * guard_score
+            * 1.35)
+            .clamp(0.0, 1.0);
+
+        if self.cooldown_hops > 0 {
+            self.cooldown_hops -= 1;
+        }
+        let rising = bass_flux >= self.previous_flux * 0.92;
+        let power_rising = bass_power > self.previous_bass_power * 1.04 + 1.0e-9;
+        let candidate = self.initialized
+            && onset_score >= 0.20
+            && bass_rms >= 0.0015
+            && bass_share >= 0.12
+            && bass_guard_share >= 0.65
+            && flux_share >= 0.30
+            && low_peak_hz <= 170.0
+            && rising
+            && power_rising
+            && strength >= 0.08;
+        if onset_score < 0.08 {
+            self.armed = true;
+        }
+        let emitted = if let Some(pending) = self.pending.take() {
+            let power_growth = bass_power / (pending.bass_power + 1.0e-12);
+            let flux_growth = bass_flux / (pending.bass_flux + 1.0e-9);
+            let overtone_drop = pending.overtone_ratio - overtone_ratio;
+            // An 808-like onset stays overtone-poor and its flux falls quickly.
+            // A kick-like transient can start spectrally smeared, but must settle
+            // strongly during the confirmation hop. Piano, bells, and bowed
+            // strings instead keep or rebuild their overtone structure.
+            let clean_sub_onset =
+                pending.overtone_ratio <= 0.12 && overtone_ratio <= 0.08 && flux_growth <= 0.25;
+            let settling_transient = pending.overtone_ratio >= 0.35
+                && overtone_ratio <= 0.22
+                && overtone_drop >= 0.16
+                && flux_growth <= 2.0;
+            let confirmed = power_growth >= 1.15 && (clean_sub_onset || settling_transient);
+            if confirmed && self.cooldown_hops == 0 {
+                self.cooldown_hops = ((self.sample_rate as f32 * 0.085 / self.hop_size as f32)
+                    .round() as usize)
+                    .max(1);
+                self.armed = false;
+                Some(pending.strength.max(strength).clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if emitted.is_none() && candidate && self.armed && self.cooldown_hops == 0 {
+            self.pending = Some(PendingBassCandidate {
+                strength,
+                bass_power,
+                bass_flux,
+                overtone_ratio,
+            });
+        }
+
+        let displayed_strength = emitted.unwrap_or(strength * 0.25);
+        self.confidence = displayed_strength.max(self.confidence * 0.84);
+        let flux_alpha = if bass_flux > self.flux_floor {
+            0.015
+        } else {
+            0.10
+        };
+        self.flux_floor += (bass_flux - self.flux_floor) * flux_alpha;
+        let deviation = (bass_flux - self.flux_floor).abs();
+        self.flux_deviation += (deviation - self.flux_deviation) * 0.04;
+        let energy_alpha = if bass_power > self.energy_floor {
+            0.006
+        } else {
+            0.08
+        };
+        self.energy_floor += (bass_power - self.energy_floor) * energy_alpha;
+        self.previous_flux = bass_flux;
+        self.previous_bass_power = bass_power;
+        self.previous_log_spectrum
+            .copy_from_slice(&self.current_log_spectrum);
+        self.initialized = true;
+
+        emitted
+    }
+}
+
+#[derive(Default)]
+struct PercussionSnapshot {
+    bass_confidence: f32,
+    drum_confidence: f32,
+    bass_strength: f32,
+    drum_strength: f32,
+    bass_event_id: u64,
+    drum_event_id: u64,
+}
+
+struct PendingDrum {
+    hops_remaining: usize,
+    onset_salience: f32,
+    broadband_score: f32,
+}
+
+struct PercussionDetector {
+    sample_rate: u32,
+    buffer: Vec<f32>,
+    fft: Arc<dyn rustfft::Fft<f32>>,
+    fft_buffer: Vec<Complex<f32>>,
+    window: Vec<f32>,
+    previous: Vec<f32>,
+    bass: BassFluxDetector,
+    onset_mean: f32,
+    onset_peak: f32,
+    initialized: bool,
+    pending_drum: Option<PendingDrum>,
+    drum_cooldown: usize,
+    state: PercussionSnapshot,
+}
+
+impl PercussionDetector {
+    fn new(sample_rate: u32) -> Self {
+        let mut planner = FftPlanner::new();
+        Self {
+            sample_rate,
+            buffer: Vec::with_capacity(PERCUSSION_FFT_SIZE * 2),
+            fft: planner.plan_fft_forward(PERCUSSION_FFT_SIZE),
+            fft_buffer: vec![Complex::new(0.0, 0.0); PERCUSSION_FFT_SIZE],
+            window: (0..PERCUSSION_FFT_SIZE)
+                .map(|i| {
+                    0.5 - 0.5
+                        * (std::f32::consts::TAU * i as f32 / (PERCUSSION_FFT_SIZE - 1) as f32)
+                            .cos()
+                })
+                .collect(),
+            previous: vec![0.0; PERCUSSION_FFT_SIZE / 2],
+            bass: BassFluxDetector::new(sample_rate),
+            onset_mean: 0.0,
+            onset_peak: 0.000_01,
+            initialized: false,
+            pending_drum: None,
+            drum_cooldown: 0,
+            state: PercussionSnapshot::default(),
+        }
+    }
+
+    fn push(&mut self, samples: &[f32]) {
+        if let Some(strength) = self.bass.push(samples) {
+            self.state.bass_event_id = self.state.bass_event_id.wrapping_add(1).max(1);
+            self.state.bass_strength = strength;
+            self.state.bass_confidence = strength.max(self.state.bass_confidence);
+        } else {
+            self.state.bass_confidence = self.bass.confidence;
+        }
+
+        self.buffer.extend_from_slice(samples);
+        while self.buffer.len() >= PERCUSSION_FFT_SIZE {
+            self.analyze_window();
+            self.buffer.drain(..PERCUSSION_HOP_SIZE);
+        }
+    }
+
+    fn analyze_window(&mut self) {
+        for ((sample, weight), output) in self.buffer[..PERCUSSION_FFT_SIZE]
+            .iter()
+            .zip(&self.window)
+            .zip(&mut self.fft_buffer)
+        {
+            *output = Complex::new(sample * weight, 0.0);
+        }
+        self.fft.process(&mut self.fft_buffer);
+
+        let hz_per_bin = self.sample_rate as f32 / PERCUSSION_FFT_SIZE as f32;
+        let mut flux = [0.0f32; 3];
+        let mut energy = [0.0f32; 3];
+        let mut bins = [0usize; 3];
+        let mut active_bins = [0usize; 3];
+        let mut flatness_sum = 0.0f32;
+        let mut flatness_log_sum = 0.0f32;
+        let mut flatness_bins = 0usize;
+        let mut spectral_max = 0.0f32;
+        for bin in 1..self.previous.len() {
+            let hz = bin as f32 * hz_per_bin;
+            let band = if (35.0..160.0).contains(&hz) {
+                Some(0)
+            } else if (160.0..1_500.0).contains(&hz) {
+                Some(1)
+            } else if (1_500.0..6_000.0).contains(&hz) {
+                Some(2)
+            } else {
+                None
+            };
+            let linear_magnitude = self.fft_buffer[bin].norm() * 2.0 / PERCUSSION_FFT_SIZE as f32;
+            let magnitude = (1.0 + linear_magnitude * 32.0).ln();
+            if let Some(band) = band {
+                let reference = self.previous[bin - 1]
+                    .max(self.previous[bin])
+                    .max(self.previous.get(bin + 1).copied().unwrap_or_default());
+                let increase = (magnitude - reference).max(0.0);
+                flux[band] += increase;
+                energy[band] += magnitude;
+                bins[band] += 1;
+                if increase > 0.018 && magnitude > 0.025 {
+                    active_bins[band] += 1;
+                }
+                if band > 0 {
+                    flatness_sum += linear_magnitude;
+                    flatness_log_sum += (linear_magnitude + 1.0e-9).ln();
+                    flatness_bins += 1;
+                    spectral_max = spectral_max.max(linear_magnitude);
+                }
+            }
+            self.previous[bin] = magnitude;
+        }
+        for band in 0..3 {
+            flux[band] /= bins[band].max(1) as f32;
+            energy[band] /= bins[band].max(1) as f32;
+        }
+
+        let total_flux = flux.iter().sum::<f32>();
+        let onset_raw = flux[0] * 0.7 + flux[1] * 0.85 + flux[2] * 0.55;
+        let onset_salience = adaptive_salience(
+            onset_raw,
+            &mut self.onset_mean,
+            &mut self.onset_peak,
+            self.initialized,
+        );
+        self.initialized = true;
+
+        let hop = &self.buffer[PERCUSSION_FFT_SIZE - PERCUSSION_HOP_SIZE..PERCUSSION_FFT_SIZE];
+        let hop_rms = (hop.iter().map(|sample| sample * sample).sum::<f32>()
+            / PERCUSSION_HOP_SIZE as f32)
+            .sqrt();
+        let hop_peak = hop.iter().map(|sample| sample.abs()).fold(0.0, f32::max);
+        let crest = hop_peak / hop_rms.max(0.000_01);
+        let transient_bins = active_bins[1] + active_bins[2];
+        let transient_density = transient_bins as f32 / (bins[1] + bins[2]).max(1) as f32;
+        let spectral_flatness = if flatness_bins == 0 {
+            0.0
+        } else {
+            let arithmetic = flatness_sum / flatness_bins as f32;
+            (flatness_log_sum / flatness_bins as f32).exp() / arithmetic.max(1.0e-9)
+        };
+        let spectral_crest = if flatness_bins == 0 {
+            f32::INFINITY
+        } else {
+            spectral_max / (flatness_sum / flatness_bins as f32).max(1.0e-9)
+        };
+
+        // bass_event_id/bass_strength are generated by BassFluxDetector in push().
+        // The FFT path below is reserved for slower snare/percussion classification.
+        self.state.drum_confidence *= 0.9;
+
+        self.drum_cooldown = self.drum_cooldown.saturating_sub(1);
+        let cooldown_hops = ((self.sample_rate as f32 * 0.075 / PERCUSSION_HOP_SIZE as f32).round()
+            as usize)
+            .max(1);
+
+        if let Some(pending) = &mut self.pending_drum {
+            pending.hops_remaining = pending.hops_remaining.saturating_sub(1);
+            if pending.hops_remaining == 0 {
+                let noise_score = ((spectral_flatness - 0.2) / 0.5).clamp(0.0, 1.0)
+                    * ((18.0 - spectral_crest) / 14.0).clamp(0.0, 1.0);
+                let drum_score = pending.onset_salience * pending.broadband_score * noise_score;
+                if drum_score >= 0.1 && self.drum_cooldown == 0 {
+                    self.state.drum_event_id = self.state.drum_event_id.wrapping_add(1).max(1);
+                    self.state.drum_strength = drum_score;
+                    self.state.drum_confidence = drum_score;
+                    self.drum_cooldown = cooldown_hops;
+                }
+                self.pending_drum = None;
+            }
+        } else {
+            let broadband_ratio = (flux[1] + flux[2]) / total_flux.max(1.0e-7);
+            let broadband_score = ((broadband_ratio - 0.42) / 0.45).clamp(0.0, 1.0);
+            if onset_salience >= 0.18
+                && broadband_score > 0.05
+                && transient_density >= 0.035
+                && crest >= 1.25
+            {
+                let confirmation_hops = ((self.sample_rate as f32 * 0.045
+                    / PERCUSSION_HOP_SIZE as f32)
+                    .round() as usize)
+                    .max(1);
+                self.pending_drum = Some(PendingDrum {
+                    hops_remaining: confirmation_hops,
+                    onset_salience,
+                    broadband_score,
+                });
+            }
+        }
+    }
+}
+
+fn adaptive_salience(raw: f32, mean: &mut f32, peak: &mut f32, initialized: bool) -> f32 {
+    if !initialized {
+        *mean = raw;
+        *peak = raw.max(0.000_01);
+        return 0.0;
+    }
+    let excess = (raw - *mean * 1.35).max(0.0);
+    *mean = *mean * 0.985 + raw * 0.015;
+    *peak = (*peak * 0.94).max(excess).max(0.000_01);
+    (excess / *peak).clamp(0.0, 1.0)
 }
 
 impl AudioSnapshot {
@@ -54,10 +625,11 @@ pub struct Analyzer {
     flux_peak: f32,
     flux_mean: f32,
     flux_initialized: bool,
-    onset_cooldown: u8,
     pending_notes: bool,
     colorchord: ChromaticAnalyzer,
     event_id: u64,
+    fast_onset: FastOnsetDetector,
+    percussion: PercussionDetector,
 }
 
 impl Analyzer {
@@ -78,10 +650,11 @@ impl Analyzer {
             flux_peak: 0.0,
             flux_mean: 0.0,
             flux_initialized: false,
-            onset_cooldown: 0,
             pending_notes: false,
             colorchord: ChromaticAnalyzer::default(),
             event_id: 0,
+            fast_onset: FastOnsetDetector::new(sample_rate),
+            percussion: PercussionDetector::new(sample_rate),
         }
     }
 
@@ -94,13 +667,23 @@ impl Analyzer {
         self.flux_peak = 0.0;
         self.flux_mean = 0.0;
         self.flux_initialized = false;
-        self.onset_cooldown = 0;
         self.pending_notes = false;
         self.colorchord.reset();
         self.event_id = 0;
+        self.fast_onset = FastOnsetDetector::new(sample_rate);
+        self.percussion = PercussionDetector::new(sample_rate);
     }
 
     pub fn push(&mut self, mono: &[f32], onset_threshold: f32) -> Option<AudioSnapshot> {
+        self.percussion.push(mono);
+        if self
+            .fast_onset
+            .process(mono, self.sample_rate, onset_threshold)
+            .is_some()
+        {
+            self.event_id = self.event_id.wrapping_add(1).max(1);
+            self.pending_notes = true;
+        }
         self.buffer.extend_from_slice(mono);
         if self.buffer.len() < FFT_SIZE {
             return None;
@@ -147,7 +730,7 @@ impl Analyzer {
             flux_bins += 1;
         }
         flux /= flux_bins.max(1) as f32;
-        let onset_strength = if self.flux_initialized {
+        let spectral_onset_strength = if self.flux_initialized {
             self.flux_mean = self.flux_mean * 0.97 + flux * 0.03;
             let excess = (flux - self.flux_mean).max(0.0);
             self.flux_peak = (self.flux_peak * 0.94).max(excess).max(0.000_01);
@@ -188,16 +771,13 @@ impl Analyzer {
                 *c /= max_chroma;
             }
         }
+        let onset_strength = self
+            .fast_onset
+            .confidence
+            .max(spectral_onset_strength * 0.60)
+            .clamp(0.0, 1.0);
         let emit_notes = self.pending_notes;
         self.pending_notes = false;
-        if self.onset_cooldown > 0 {
-            self.onset_cooldown -= 1;
-        }
-        if onset_strength >= onset_threshold.clamp(0.05, 1.0) && self.onset_cooldown == 0 {
-            self.pending_notes = true;
-            self.onset_cooldown = 5;
-            self.event_id = self.event_id.wrapping_add(1).max(1);
-        }
         let notes = if emit_notes {
             let mut ranked: Vec<_> = chroma
                 .iter()
@@ -215,15 +795,21 @@ impl Analyzer {
         } else {
             vec![]
         };
-        // Keep only the samples required for the next 75%-overlapped window.
-        // WASAPI packets may be larger than one FFT hop; draining one fixed
-        // hop would then leave samples behind and grow this buffer forever.
-        let retained = FFT_SIZE - FFT_SIZE / 4;
+        // Keep 4095 samples so, after the initial FFT warm-up, every non-empty
+        // input packet can publish the newest fast bass_event_id immediately.
+        // This intentionally favors LED latency over reducing FFT call frequency.
+        let retained = FFT_SIZE - 1;
         let drain = self.buffer.len().saturating_sub(retained);
         self.buffer.drain(..drain);
         Some(AudioSnapshot {
             level,
             onset_strength,
+            bass_confidence: self.percussion.state.bass_confidence,
+            drum_confidence: self.percussion.state.drum_confidence,
+            bass_strength: self.percussion.state.bass_strength,
+            drum_strength: self.percussion.state.drum_strength,
+            bass_event_id: self.percussion.state.bass_event_id,
+            drum_event_id: self.percussion.state.drum_event_id,
             sample_rate: self.sample_rate,
             spectrum,
             chroma,
@@ -254,6 +840,177 @@ pub fn apply_input_gain(samples: &mut [f32], gain: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn silence_then_hit(sample_rate: u32, hit: &[f32], chunks: &[usize]) -> PercussionDetector {
+        let mut detector = PercussionDetector::new(sample_rate);
+        let mut samples = vec![0.0; PERCUSSION_FFT_SIZE * 2];
+        samples.extend_from_slice(hit);
+        let mut offset = 0;
+        let mut chunk_index = 0;
+        while offset < samples.len() {
+            let size = chunks[chunk_index % chunks.len()].min(samples.len() - offset);
+            detector.push(&samples[offset..offset + size]);
+            offset += size;
+            chunk_index += 1;
+        }
+        detector
+    }
+
+    fn bass_pulse(sample_rate: u32) -> Vec<f32> {
+        (0..(sample_rate / 12) as usize)
+            .map(|i| {
+                let time = i as f32 / sample_rate as f32;
+                let frequency = 105.0 - 48.0 * (time * 12.0).clamp(0.0, 1.0);
+                (std::f32::consts::TAU * frequency * time).sin() * (-time * 38.0).exp() * 0.9
+            })
+            .collect()
+    }
+
+    fn snare(sample_rate: u32) -> Vec<f32> {
+        let mut seed = 0x1234_5678u32;
+        let mut previous = 0.0;
+        (0..(sample_rate / 16) as usize)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                let high_pass = noise - previous * 0.82;
+                previous = noise;
+                high_pass * (-(i as f32 / sample_rate as f32) * 48.0).exp() * 0.55
+            })
+            .collect()
+    }
+
+    fn vocal(sample_rate: u32, seconds: f32) -> Vec<f32> {
+        let length = (sample_rate as f32 * seconds) as usize;
+        (0..length)
+            .map(|i| {
+                let time = i as f32 / sample_rate as f32;
+                let syllable = (time % 0.32) / 0.32;
+                let envelope = (std::f32::consts::PI * syllable).sin().powi(2);
+                let fundamental = 185.0 + (std::f32::consts::TAU * 4.7 * time).sin() * 3.0;
+                let mut sample = 0.0;
+                for harmonic in 1..=9 {
+                    let hz = fundamental * harmonic as f32;
+                    let formant = (-((hz - 760.0) / 620.0).powi(2)).exp()
+                        + 0.55 * (-((hz - 1_650.0) / 850.0).powi(2)).exp();
+                    sample += (std::f32::consts::TAU * hz * time).sin() * formant / harmonic as f32;
+                }
+                sample * envelope * 0.24
+            })
+            .collect()
+    }
+
+    fn violin(sample_rate: u32, seconds: f32) -> Vec<f32> {
+        let length = (sample_rate as f32 * seconds) as usize;
+        let mut phase = 0.0f32;
+        (0..length)
+            .map(|i| {
+                let time = i as f32 / sample_rate as f32;
+                let bow_phase = (time % 0.42) / 0.42;
+                let bow_envelope =
+                    (bow_phase / 0.045).min(1.0) * ((1.0 - bow_phase) / 0.08).clamp(0.0, 1.0);
+                let fundamental = 880.0 + (std::f32::consts::TAU * 5.8 * time).sin() * 16.0;
+                phase += std::f32::consts::TAU * fundamental / sample_rate as f32;
+                let sample = (1..=10)
+                    .map(|harmonic| (phase * harmonic as f32).sin() / (harmonic as f32).powf(1.25))
+                    .sum::<f32>();
+                sample * bow_envelope * 0.22
+            })
+            .collect()
+    }
+
+    fn piano(sample_rate: u32, seconds: f32) -> Vec<f32> {
+        let length = (sample_rate as f32 * seconds) as usize;
+        let frequencies = [523.25, 659.25, 783.99, 1_046.5];
+        let mut noise_seed = 0x9e37_79b9u32;
+        (0..length)
+            .map(|i| {
+                let time = i as f32 / sample_rate as f32;
+                let note_index = (time / 0.28) as usize;
+                let note_time = time % 0.28;
+                let fundamental = frequencies[note_index % frequencies.len()];
+                let envelope = (note_time / 0.003).min(1.0) * (-note_time * 3.2).exp();
+                let harmonic = (1..=12)
+                    .map(|partial| {
+                        let stretched = partial as f32 * (1.0 + partial as f32 * 0.000_12);
+                        (std::f32::consts::TAU * fundamental * stretched * note_time).sin()
+                            / (partial as f32).powf(1.15)
+                    })
+                    .sum::<f32>();
+                noise_seed = noise_seed
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
+                let hammer_noise = if note_time < 0.008 {
+                    ((noise_seed as f32 / u32::MAX as f32) * 2.0 - 1.0)
+                        * (1.0 - note_time / 0.008)
+                        * 0.12
+                } else {
+                    0.0
+                };
+                harmonic * envelope * 0.2 + hammer_noise
+            })
+            .collect()
+    }
+
+    fn low_pitched_instrument(sample_rate: u32, kind: &str) -> Vec<f32> {
+        let seconds = 1.6;
+        let length = (sample_rate as f32 * seconds) as usize;
+        (0..length)
+            .map(|index| {
+                let time = index as f32 / sample_rate as f32;
+                let note_time = time % 0.40;
+                let note = (time / 0.40) as usize;
+                let fundamental = [65.41, 82.41, 98.0, 73.42][note % 4];
+                match kind {
+                    "piano" => {
+                        let envelope = (note_time / 0.002).min(1.0) * (-note_time * 3.8).exp();
+                        (1..=10)
+                            .map(|partial| {
+                                let stretched = partial as f32
+                                    * (1.0 + partial as f32 * partial as f32 * 0.000_18);
+                                (std::f32::consts::TAU * fundamental * stretched * note_time).sin()
+                                    / (partial as f32).powf(1.08)
+                            })
+                            .sum::<f32>()
+                            * envelope
+                            * 0.20
+                    }
+                    "bell" => {
+                        let envelope = (note_time / 0.0015).min(1.0) * (-note_time * 2.1).exp();
+                        [1.0, 2.04, 2.76, 4.13, 5.42, 6.79]
+                            .iter()
+                            .enumerate()
+                            .map(|(partial, ratio)| {
+                                (std::f32::consts::TAU * fundamental * ratio * note_time).sin()
+                                    / (partial + 1) as f32
+                            })
+                            .sum::<f32>()
+                            * envelope
+                            * 0.20
+                    }
+                    "cello" => {
+                        let envelope = (note_time / 0.025).min(1.0)
+                            * ((0.40 - note_time) / 0.06).clamp(0.0, 1.0);
+                        let vibrato = 1.0 + 0.006 * (std::f32::consts::TAU * 5.2 * note_time).sin();
+                        (1..=12)
+                            .map(|partial| {
+                                (std::f32::consts::TAU
+                                    * fundamental
+                                    * vibrato
+                                    * partial as f32
+                                    * note_time)
+                                    .sin()
+                                    / partial as f32
+                            })
+                            .sum::<f32>()
+                            * envelope
+                            * 0.16
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .collect()
+    }
     #[test]
     fn detects_440hz_as_a() {
         let sample_rate = 48_000;
@@ -326,7 +1083,197 @@ mod tests {
         analyzer.push(&silence, 0.1).unwrap();
         let onset = analyzer.push(&tone, 0.1).unwrap();
         assert!(onset.onset_strength >= 0.1);
-        let pitched = analyzer.push(&tone[..FFT_SIZE / 4], 0.1).unwrap();
-        assert!(pitched.notes.contains(&9));
+        assert!(onset.notes.contains(&9));
+    }
+
+    #[test]
+    fn percussion_detector_separates_bass_and_snare() {
+        let bass_detector = silence_then_hit(48_000, &bass_pulse(48_000), &[113, 480, 257]);
+        assert!(bass_detector.state.bass_event_id > 0);
+        assert!(bass_detector.state.bass_strength >= 0.2);
+        assert_eq!(bass_detector.state.drum_event_id, 0);
+
+        let snare_detector = silence_then_hit(48_000, &snare(48_000), &[480, 71, 333]);
+        assert!(snare_detector.state.drum_event_id > 0);
+        assert!(snare_detector.state.drum_strength >= 0.2);
+        assert_eq!(snare_detector.state.bass_event_id, 0);
+    }
+
+    #[test]
+    fn percussion_detector_handles_common_sample_rates_and_packet_boundaries() {
+        for sample_rate in [44_100, 48_000, 96_000] {
+            let detector =
+                silence_then_hit(sample_rate, &bass_pulse(sample_rate), &[37, 511, 128, 997]);
+            assert!(
+                detector.state.bass_event_id > 0,
+                "bass transient missing at {sample_rate} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn bass_event_is_emitted_within_thirty_milliseconds() {
+        for sample_rate in [44_100, 48_000, 96_000] {
+            let mut detector = PercussionDetector::new(sample_rate);
+            assert!(
+                detector.bass.frame_size as f32 / sample_rate as f32 <= 0.024,
+                "analysis frame exceeded 24 ms at {sample_rate} Hz"
+            );
+            detector.push(&vec![0.0; sample_rate as usize / 10]);
+            let hit = bass_pulse(sample_rate);
+            let mut consumed = 0;
+            for chunk in hit.chunks((sample_rate as usize / 200).max(1)) {
+                detector.push(chunk);
+                consumed += chunk.len();
+                if detector.state.bass_event_id > 0 {
+                    break;
+                }
+            }
+            assert!(detector.state.bass_event_id > 0);
+            assert!(
+                consumed as f32 / sample_rate as f32 <= 0.03,
+                "bass latency exceeded 30 ms at {sample_rate} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_detector_recovers_a_quiet_bass_transient() {
+        let quiet: Vec<_> = bass_pulse(48_000)
+            .into_iter()
+            .map(|sample| sample * 0.18)
+            .collect();
+        let detector = silence_then_hit(48_000, &quiet, &[480]);
+        assert!(detector.state.bass_event_id > 0);
+    }
+
+    #[test]
+    fn singing_does_not_look_like_drums() {
+        let detector = silence_then_hit(48_000, &vocal(48_000, 1.3), &[480, 173, 311]);
+        assert_eq!(detector.state.bass_event_id, 0);
+        assert_eq!(detector.state.drum_event_id, 0);
+        assert!(detector.state.drum_confidence < 0.2);
+    }
+
+    #[test]
+    fn high_violin_with_bow_changes_does_not_look_like_drums() {
+        let detector = silence_then_hit(48_000, &violin(48_000, 1.5), &[211, 480, 97]);
+        assert_eq!(detector.state.bass_event_id, 0);
+        assert_eq!(detector.state.drum_event_id, 0);
+        assert!(detector.state.drum_confidence < 0.2);
+    }
+
+    #[test]
+    fn hard_piano_attacks_settle_as_harmonic_not_drums() {
+        let detector = silence_then_hit(48_000, &piano(48_000, 1.4), &[480, 127, 349]);
+        assert_eq!(detector.state.drum_event_id, 0);
+        assert!(detector.state.drum_confidence < 0.2);
+    }
+
+    #[test]
+    fn low_piano_bell_and_cello_do_not_trigger_bass() {
+        let mut failures = Vec::new();
+        for instrument in ["piano", "bell", "cello"] {
+            let audio = low_pitched_instrument(48_000, instrument);
+            let detector = silence_then_hit(48_000, &audio, &[137, 480, 251, 64]);
+            if detector.state.bass_event_id != 0 {
+                failures.push(format!(
+                    "{instrument}: {} events",
+                    detector.state.bass_event_id
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join(", "));
+    }
+
+    #[test]
+    fn bass_and_snare_are_detected_over_singing() {
+        let sample_rate = 48_000;
+        let mut detector = PercussionDetector::new(sample_rate);
+        detector.push(&vec![0.0; PERCUSSION_FFT_SIZE * 2]);
+        let backing = vocal(sample_rate, 1.0);
+        detector.push(&backing[..sample_rate as usize / 2]);
+        let bass_before = detector.state.bass_event_id;
+        let drum_before = detector.state.drum_event_id;
+        let mut mix = backing[sample_rate as usize / 2..].to_vec();
+        for (output, hit) in mix.iter_mut().zip(bass_pulse(sample_rate)) {
+            *output += hit;
+        }
+        let snare_offset = sample_rate as usize / 4;
+        for (output, hit) in mix[snare_offset..].iter_mut().zip(snare(sample_rate)) {
+            *output += hit;
+        }
+        for chunk in mix.chunks(317) {
+            detector.push(chunk);
+        }
+        assert!(detector.state.bass_event_id > bass_before);
+        assert!(detector.state.drum_event_id > drum_before);
+    }
+
+    #[test]
+    fn fast_onset_event_arrives_within_five_milliseconds() {
+        let sample_rate = 48_000;
+        let mut detector = FastOnsetDetector::new(sample_rate);
+        detector.process(&vec![0.0; sample_rate as usize / 10], sample_rate, 0.10);
+
+        let hit: Vec<f32> = (0..1024)
+            .map(|i| {
+                let t = i as f32 / sample_rate as f32;
+                (std::f32::consts::TAU * 900.0 * t).sin() * (-t * 80.0).exp() * 0.7
+            })
+            .collect();
+
+        let mut consumed = 0usize;
+        let mut seen = false;
+        for chunk in hit.chunks(32) {
+            consumed += chunk.len();
+            if detector.process(chunk, sample_rate, 0.10).is_some() {
+                seen = true;
+                break;
+            }
+        }
+
+        assert!(seen);
+        assert!(consumed as f32 / sample_rate as f32 <= 0.005);
+    }
+
+    #[test]
+    fn confirmed_superflux_bass_event_arrives_within_sixteen_milliseconds() {
+        let sample_rate = 48_000;
+        let mut detector = PercussionDetector::new(sample_rate);
+        detector.push(&vec![0.0; sample_rate as usize / 10]);
+
+        let before = detector.state.bass_event_id;
+        let hit = bass_pulse(sample_rate);
+        let mut consumed = 0usize;
+        for chunk in hit.chunks(64) {
+            detector.push(chunk);
+            consumed += chunk.len();
+            if detector.state.bass_event_id != before {
+                break;
+            }
+        }
+
+        assert!(detector.state.bass_event_id != before);
+        assert!(
+            consumed as f32 / sample_rate as f32 <= 0.016,
+            "confirmed bass latency was {:.1} ms",
+            consumed as f32 / sample_rate as f32 * 1_000.0
+        );
+    }
+
+    #[test]
+    fn sustained_bass_does_not_retrigger_continuously() {
+        let sample_rate = 48_000;
+        let bass: Vec<_> = (0..sample_rate as usize)
+            .map(|i| (std::f32::consts::TAU * 82.0 * i as f32 / sample_rate as f32).sin() * 0.45)
+            .collect();
+        let detector = silence_then_hit(sample_rate, &bass, &[480]);
+        assert!(
+            detector.state.bass_event_id <= 2,
+            "sustained bass emitted {} events",
+            detector.state.bass_event_id
+        );
+        assert_eq!(detector.state.drum_event_id, 0);
     }
 }

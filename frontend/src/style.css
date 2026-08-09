@@ -3,4 +3,5 @@
 .range>small{grid-column:2/4;color:var(--muted);margin-top:2px}
 .controller-strip-list{display:grid;gap:11px;margin-top:12px}.strip-preview{padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:#0d131d}.strip-preview-head{display:flex;align-items:center;gap:10px}.strip-preview-head strong{font-size:12px}.strip-preview-head span{font-size:10px;color:var(--muted);margin-left:auto}.strip-preview>small{display:block;color:#687489;font-size:10px;margin-top:4px}.strip-preview .pixels{height:22px;margin-top:8px}.empty-strip{color:var(--muted);font-size:11px}
 .effect-hint{color:var(--muted);font-size:10px;line-height:1.5;margin-left:120px}
+.percussion-meters{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}.percussion-meters label{font-size:11px}.percussion-meters label span{float:right;color:var(--muted)}.percussion-meters .meter{clear:both;margin-top:7px}
 .group-span{display:grid;gap:4px}.group-span>small{color:var(--muted);font-size:9px;margin-left:4px}

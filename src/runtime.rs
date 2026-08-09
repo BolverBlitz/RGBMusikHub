@@ -26,6 +26,12 @@ pub struct LiveMessage {
     pub running: bool,
     pub level: f32,
     pub onset_strength: f32,
+    pub bass_confidence: f32,
+    pub drum_confidence: f32,
+    pub bass_strength: f32,
+    pub drum_strength: f32,
+    pub bass_event_id: u64,
+    pub drum_event_id: u64,
     pub spectrum: Vec<f32>,
     pub chroma: [f32; 12],
     pub notes: Vec<u8>,
@@ -42,6 +48,12 @@ impl Default for LiveMessage {
             running: false,
             level: 0.0,
             onset_strength: 0.0,
+            bass_confidence: 0.0,
+            drum_confidence: 0.0,
+            bass_strength: 0.0,
+            drum_strength: 0.0,
+            bass_event_id: 0,
+            drum_event_id: 0,
             spectrum: vec![],
             chroma: [0.0; 12],
             notes: vec![],
@@ -176,7 +188,7 @@ impl Runtime {
                         let now = Instant::now(); let dt = now.duration_since(last_frame).as_secs_f32(); last_frame = now;
                         let cfg = config.read().clone();
                         let frames = renderer.render(&cfg, &snapshot, dt);
-                        let preview = LiveMessage { running: true, level: snapshot.level, onset_strength: snapshot.onset_strength, spectrum: downsample(&snapshot.spectrum, 64), chroma: snapshot.chroma, notes: snapshot.notes.clone(), colorchord_chroma: snapshot.colorchord_chroma, colorchord_notes: snapshot.colorchord_notes.clone(), event_id: snapshot.event_id, frames: frames.clone(), error: None };
+                        let preview = LiveMessage { running: true, level: snapshot.level, onset_strength: snapshot.onset_strength, bass_confidence: snapshot.bass_confidence, drum_confidence: snapshot.drum_confidence, bass_strength: snapshot.bass_strength, drum_strength: snapshot.drum_strength, bass_event_id: snapshot.bass_event_id, drum_event_id: snapshot.drum_event_id, spectrum: downsample(&snapshot.spectrum, 64), chroma: snapshot.chroma, notes: snapshot.notes.clone(), colorchord_chroma: snapshot.colorchord_chroma, colorchord_notes: snapshot.colorchord_notes.clone(), event_id: snapshot.event_id, frames: frames.clone(), error: None };
                         let _ = live.send(preview);
                         network_tx.send_replace(Some((cfg.controllers.clone(), frames)));
                     }

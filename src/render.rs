@@ -20,13 +20,17 @@ pub struct ControllerFrame {
 #[derive(Default)]
 struct GroupState {
     smoothed: f32,
+    pulse: f32,
     particles: Vec<Particle>,
     last_note_event: u64,
+    last_bass_event: u64,
+    last_drum_event: u64,
 }
 struct Particle {
     position: f32,
     direction: f32,
     note: Option<u8>,
+    intensity: f32,
     age: f32,
 }
 
@@ -192,22 +196,68 @@ impl Renderer {
                         .collect()
                 }
             }
+            Effect::Percussion {
+                target,
+                color_style,
+                solid_color,
+                ..
+            } => {
+                state.pulse *= (-dt.max(0.0) / 0.16).exp();
+                for strength in percussion_events(state, *target, snapshot) {
+                    if strength >= percussion_threshold(common.sensitivity) {
+                        state.pulse = state.pulse.max(strength);
+                    }
+                }
+                (0..len)
+                    .map(|index| {
+                        let position = if len <= 1 {
+                            0.5
+                        } else {
+                            index as f32 / (len - 1) as f32
+                        };
+                        let rgb = match color_style {
+                            PercussionColorStyle::Solid => {
+                                solid_color.map(|channel| channel as f32 / 255.0)
+                            }
+                            PercussionColorStyle::Gradient => gradient(&common.gradient, position),
+                        };
+                        rgb_to_rgbw(rgb, common, master * state.pulse)
+                    })
+                    .collect()
+            }
             Effect::NoteFlow {
                 origin,
                 speed,
                 trail,
                 analyzer,
+                trigger,
+                color_style,
+                solid_color,
                 note_colors,
                 ..
             } => {
-                let notes = match analyzer {
-                    NoteAnalyzer::AdaptiveFft => &snapshot.notes,
-                    NoteAnalyzer::ColorChord => &snapshot.colorchord_notes,
-                };
-                if !notes.is_empty() && snapshot.event_id != state.last_note_event {
-                    state.last_note_event = snapshot.event_id;
-                    for &note in notes {
-                        spawn_particle(state, *origin, Some(note));
+                if *trigger == FlowTrigger::Notes {
+                    let notes = match analyzer {
+                        NoteAnalyzer::AdaptiveFft => &snapshot.notes,
+                        NoteAnalyzer::ColorChord => &snapshot.colorchord_notes,
+                    };
+                    if !notes.is_empty() && snapshot.event_id != state.last_note_event {
+                        state.last_note_event = snapshot.event_id;
+                        for &note in notes {
+                            spawn_particle(state, *origin, Some(note), 1.0);
+                        }
+                    }
+                } else {
+                    let target = match trigger {
+                        FlowTrigger::Bass => PercussionTarget::Bass,
+                        FlowTrigger::Drums => PercussionTarget::Drums,
+                        FlowTrigger::Both => PercussionTarget::Both,
+                        FlowTrigger::Notes => unreachable!(),
+                    };
+                    for strength in percussion_events(state, target, snapshot) {
+                        if strength >= percussion_threshold(common.sensitivity) {
+                            spawn_particle(state, *origin, None, strength);
+                        }
                     }
                 }
                 for particle in &mut state.particles {
@@ -233,9 +283,15 @@ impl Renderer {
                             .map(|note| {
                                 note_colors[note as usize].map(|channel| channel as f32 / 255.0)
                             })
-                            .unwrap_or_else(|| gradient(&common.gradient, pos));
+                            .unwrap_or_else(|| match color_style {
+                                PercussionColorStyle::Solid => {
+                                    solid_color.map(|channel| channel as f32 / 255.0)
+                                }
+                                PercussionColorStyle::Gradient => gradient(&common.gradient, pos),
+                            });
                         for channel in 0..3 {
-                            rgb[channel] = rgb[channel].max(particle_color[channel] * strength);
+                            rgb[channel] = rgb[channel]
+                                .max(particle_color[channel] * strength * particle.intensity);
                         }
                     }
                     *pixel = rgb_to_rgbw(rgb, common, master);
@@ -246,12 +302,13 @@ impl Renderer {
     }
 }
 
-fn spawn_particle(state: &mut GroupState, origin: Origin, note: Option<u8>) {
+fn spawn_particle(state: &mut GroupState, origin: Origin, note: Option<u8>, intensity: f32) {
     match origin {
         Origin::Right => state.particles.push(Particle {
             position: 1.0,
             direction: -1.0,
             note,
+            intensity,
             age: 0.0,
         }),
         Origin::Center => {
@@ -259,12 +316,14 @@ fn spawn_particle(state: &mut GroupState, origin: Origin, note: Option<u8>) {
                 position: 0.5,
                 direction: -1.0,
                 note,
+                intensity,
                 age: 0.0,
             });
             state.particles.push(Particle {
                 position: 0.5,
                 direction: 1.0,
                 note,
+                intensity,
                 age: 0.0,
             });
         }
@@ -272,9 +331,37 @@ fn spawn_particle(state: &mut GroupState, origin: Origin, note: Option<u8>) {
             position: 0.0,
             direction: 1.0,
             note,
+            intensity,
             age: 0.0,
         }),
     }
+}
+
+fn percussion_threshold(sensitivity: f32) -> f32 {
+    (0.1 / sensitivity.max(0.1).sqrt()).clamp(0.04, 0.35)
+}
+
+fn percussion_events(
+    state: &mut GroupState,
+    target: PercussionTarget,
+    snapshot: &AudioSnapshot,
+) -> Vec<f32> {
+    let mut strengths = Vec::with_capacity(2);
+    let new_bass = snapshot.bass_event_id != 0 && snapshot.bass_event_id != state.last_bass_event;
+    let new_drum = snapshot.drum_event_id != 0 && snapshot.drum_event_id != state.last_drum_event;
+    if new_bass {
+        state.last_bass_event = snapshot.bass_event_id;
+    }
+    if new_drum {
+        state.last_drum_event = snapshot.drum_event_id;
+    }
+    if new_bass && matches!(target, PercussionTarget::Bass | PercussionTarget::Both) {
+        strengths.push(snapshot.bass_strength);
+    }
+    if new_drum && matches!(target, PercussionTarget::Drums | PercussionTarget::Both) {
+        strengths.push(snapshot.drum_strength);
+    }
+    strengths
 }
 
 fn group_mapping(group: &LedGroup, strips: &HashMap<Uuid, &Strip>) -> Vec<(Uuid, u16)> {
@@ -549,11 +636,89 @@ mod tests {
             trail: 0.2,
             onset_threshold: 0.25,
             analyzer: NoteAnalyzer::ColorChord,
+            trigger: FlowTrigger::Notes,
+            color_style: PercussionColorStyle::Solid,
+            solid_color: [255, 70, 15],
             note_colors: colors,
         };
 
         let output =
             Renderer::default().render_effect(Uuid::new_v4(), &effect, 20, &snapshot, 0.0, 1.0);
         assert!(output[0].r > 0);
+    }
+
+    #[test]
+    fn percussion_pulses_the_full_strip_with_solid_or_gradient_color() {
+        let snapshot = AudioSnapshot {
+            bass_event_id: 1,
+            bass_strength: 1.0,
+            ..Default::default()
+        };
+        let common = CommonEffect {
+            sensitivity: 1.0,
+            gradient: vec![
+                GradientStop {
+                    position: 0.0,
+                    color: [255, 0, 0],
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: [0, 0, 255],
+                },
+            ],
+            ..Default::default()
+        };
+        let solid = Effect::Percussion {
+            common: common.clone(),
+            target: PercussionTarget::Bass,
+            color_style: PercussionColorStyle::Solid,
+            solid_color: [0, 255, 0],
+        };
+        let gradient_effect = Effect::Percussion {
+            common,
+            target: PercussionTarget::Bass,
+            color_style: PercussionColorStyle::Gradient,
+            solid_color: [0, 255, 0],
+        };
+
+        let solid_output =
+            Renderer::default().render_effect(Uuid::new_v4(), &solid, 8, &snapshot, 0.0, 1.0);
+        assert!(solid_output.iter().all(|pixel| pixel.g == 255));
+        let gradient_output = Renderer::default().render_effect(
+            Uuid::new_v4(),
+            &gradient_effect,
+            8,
+            &snapshot,
+            0.0,
+            1.0,
+        );
+        assert_eq!(gradient_output[0].r, 255);
+        assert_eq!(gradient_output[7].b, 255);
+    }
+
+    #[test]
+    fn noteflow_spawns_solid_particle_from_drum_event() {
+        let snapshot = AudioSnapshot {
+            drum_event_id: 7,
+            drum_strength: 1.0,
+            ..Default::default()
+        };
+        let effect = Effect::NoteFlow {
+            common: CommonEffect::default(),
+            origin: Origin::Left,
+            speed: 0.35,
+            trail: 0.2,
+            onset_threshold: 0.25,
+            analyzer: NoteAnalyzer::AdaptiveFft,
+            trigger: FlowTrigger::Drums,
+            color_style: PercussionColorStyle::Solid,
+            solid_color: [0, 255, 0],
+            note_colors: [[0; 3]; 12],
+        };
+
+        let output =
+            Renderer::default().render_effect(Uuid::new_v4(), &effect, 20, &snapshot, 0.0, 1.0);
+        assert!(output[0].g > 0);
+        assert_eq!(output[0].r, 0);
     }
 }

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 5;
+pub const CONFIG_SCHEMA_VERSION: u32 = 7;
 pub const MAX_LEDS_PER_CONTROLLER: u16 = 16_384;
 
 fn default_udp_port() -> u16 {
@@ -130,6 +130,37 @@ pub enum NoteAnalyzer {
     ColorChord,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowTrigger {
+    #[default]
+    Notes,
+    Bass,
+    Drums,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PercussionTarget {
+    Bass,
+    Drums,
+    #[default]
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PercussionColorStyle {
+    #[default]
+    Solid,
+    Gradient,
+}
+
+fn default_percussion_color() -> [u8; 3] {
+    [255, 70, 15]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GradientStop {
     pub position: f32,
@@ -201,6 +232,15 @@ pub enum Effect {
         #[serde(default = "default_colorchord_peak_threshold")]
         peak_threshold: f32,
     },
+    Percussion {
+        common: CommonEffect,
+        #[serde(default)]
+        target: PercussionTarget,
+        #[serde(default)]
+        color_style: PercussionColorStyle,
+        #[serde(default = "default_percussion_color")]
+        solid_color: [u8; 3],
+    },
     NoteFlow {
         common: CommonEffect,
         origin: Origin,
@@ -209,6 +249,12 @@ pub enum Effect {
         onset_threshold: f32,
         #[serde(default)]
         analyzer: NoteAnalyzer,
+        #[serde(default)]
+        trigger: FlowTrigger,
+        #[serde(default)]
+        color_style: PercussionColorStyle,
+        #[serde(default = "default_percussion_color")]
+        solid_color: [u8; 3],
         note_colors: [[u8; 3]; 12],
     },
 }
@@ -226,6 +272,7 @@ impl Effect {
             Self::Amplitude { common, .. }
             | Self::Spectrum { common, .. }
             | Self::ColorChord { common, .. }
+            | Self::Percussion { common, .. }
             | Self::NoteFlow { common, .. } => common,
         }
     }
@@ -450,19 +497,50 @@ impl AppConfig {
                     .iter()
                     .any(|e| !group_ids.contains(&e.group_id))
                 || preset.effects.iter().any(|assignment| {
-                    matches!(
-                        &assignment.effect,
-                        Effect::Amplitude {
-                            origin_position,
-                            ..
-                        } if !origin_position.is_finite()
-                            || !(0.0..=1.0).contains(origin_position)
-                    ) || matches!(
-                        &assignment.effect,
-                        Effect::ColorChord { peak_threshold, .. }
-                            if !peak_threshold.is_finite()
-                                || !(0.05..=1.0).contains(peak_threshold)
-                    )
+                    let common = assignment.effect.common();
+                    let invalid_common = !common.low_hz.is_finite()
+                        || !common.high_hz.is_finite()
+                        || common.low_hz < 1.0
+                        || common.high_hz <= common.low_hz
+                        || common.high_hz > 24_000.0
+                        || !common.sensitivity.is_finite()
+                        || !(0.0..=4.0).contains(&common.sensitivity)
+                        || !common.noise_gate.is_finite()
+                        || !(0.0..=1.0).contains(&common.noise_gate)
+                        || !common.attack.is_finite()
+                        || !(0.0..=1.0).contains(&common.attack)
+                        || !common.release.is_finite()
+                        || !(0.0..=1.0).contains(&common.release)
+                        || !common.brightness.is_finite()
+                        || !(0.0..=1.0).contains(&common.brightness)
+                        || !common.white_mix.is_finite()
+                        || !(0.0..=1.0).contains(&common.white_mix)
+                        || common.gradient.iter().any(|stop| {
+                            !stop.position.is_finite() || !(0.0..=1.0).contains(&stop.position)
+                        });
+                    invalid_common
+                        || matches!(
+                            &assignment.effect,
+                            Effect::Amplitude {
+                                origin_position,
+                                ..
+                            } if !origin_position.is_finite()
+                                || !(0.0..=1.0).contains(origin_position)
+                        )
+                        || matches!(
+                            &assignment.effect,
+                            Effect::ColorChord { peak_threshold, .. }
+                                if !peak_threshold.is_finite()
+                                    || !(0.05..=1.0).contains(peak_threshold)
+                        )
+                        || matches!(
+                            &assignment.effect,
+                            Effect::NoteFlow { speed, trail, onset_threshold, .. }
+                                if !speed.is_finite() || !(0.0..=1.5).contains(speed)
+                                    || !trail.is_finite() || !(0.0..=0.5).contains(trail)
+                                    || !onset_threshold.is_finite()
+                                    || !(0.05..=1.0).contains(onset_threshold)
+                        )
                 })
             {
                 return Err(ValidationError::InvalidPreset(preset.name.clone()));

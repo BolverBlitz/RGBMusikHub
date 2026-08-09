@@ -71,7 +71,7 @@ impl ConfigStore {
 }
 
 fn migrate(value: &mut serde_json::Value, from: u32) -> Result<()> {
-    if !matches!(from, 1..=4) {
+    if !matches!(from, 1..=6) {
         bail!("Keine Migration für Konfigurationsschema {from} verfügbar");
     }
     let root = value
@@ -145,6 +145,47 @@ fn migrate(value: &mut serde_json::Value, from: u32) -> Result<()> {
                 effect
                     .entry("analyzer")
                     .or_insert_with(|| serde_json::Value::String("adaptive_fft".into()));
+                effect
+                    .entry("trigger")
+                    .or_insert_with(|| serde_json::Value::String("notes".into()));
+                effect
+                    .entry("color_style")
+                    .or_insert_with(|| serde_json::Value::String("solid".into()));
+                effect
+                    .entry("solid_color")
+                    .or_insert_with(|| serde_json::json!([255, 70, 15]));
+                if from == 6
+                    && effect.get("trigger").and_then(|value| value.as_str()) == Some("kick")
+                {
+                    effect.insert("trigger".into(), "bass".into());
+                }
+            }
+        }
+    }
+    if from == 6
+        && let Some(presets) = root
+            .get_mut("presets")
+            .and_then(|value| value.as_array_mut())
+    {
+        for preset in presets {
+            let Some(effects) = preset
+                .get_mut("effects")
+                .and_then(|value| value.as_array_mut())
+            else {
+                continue;
+            };
+            for assignment in effects {
+                let Some(effect) = assignment
+                    .get_mut("effect")
+                    .and_then(|value| value.as_object_mut())
+                else {
+                    continue;
+                };
+                if effect.get("type").and_then(|value| value.as_str()) == Some("percussion")
+                    && effect.get("target").and_then(|value| value.as_str()) == Some("kick")
+                {
+                    effect.insert("target".into(), "bass".into());
+                }
             }
         }
     }
@@ -209,7 +250,7 @@ mod tests {
 
         migrate(&mut old, 3).unwrap();
 
-        assert_eq!(old["schema_version"], 5);
+        assert_eq!(old["schema_version"], 7);
         let threshold = old["presets"][0]["effects"][0]["effect"]["onset_threshold"]
             .as_f64()
             .unwrap();
@@ -231,7 +272,7 @@ mod tests {
 
         migrate(&mut old, 4).unwrap();
 
-        assert_eq!(old["schema_version"], 5);
+        assert_eq!(old["schema_version"], 7);
         assert_eq!(
             old["presets"][0]["effects"][0]["effect"]["onset_threshold"],
             0.25
@@ -240,5 +281,49 @@ mod tests {
             old["presets"][0]["effects"][0]["effect"]["analyzer"],
             "adaptive_fft"
         );
+    }
+
+    #[test]
+    fn migrates_v5_noteflow_as_note_trigger() {
+        let mut old = serde_json::json!({
+            "schema_version": 5,
+            "presets": [{"effects": [{"effect": {
+                "type": "note_flow", "onset_threshold": 0.25,
+                "analyzer": "color_chord"
+            }}]}]
+        });
+
+        migrate(&mut old, 5).unwrap();
+
+        assert_eq!(old["schema_version"], 7);
+        assert_eq!(
+            old["presets"][0]["effects"][0]["effect"]["trigger"],
+            "notes"
+        );
+        assert_eq!(
+            old["presets"][0]["effects"][0]["effect"]["color_style"],
+            "solid"
+        );
+        assert_eq!(
+            old["presets"][0]["effects"][0]["effect"]["solid_color"],
+            serde_json::json!([255, 70, 15])
+        );
+    }
+
+    #[test]
+    fn migrates_v6_kick_selections_to_bass() {
+        let mut old = serde_json::json!({
+            "schema_version": 6,
+            "presets": [{"effects": [
+                {"effect": {"type": "note_flow", "trigger": "kick"}},
+                {"effect": {"type": "percussion", "target": "kick"}}
+            ]}]
+        });
+
+        migrate(&mut old, 6).unwrap();
+
+        assert_eq!(old["schema_version"], 7);
+        assert_eq!(old["presets"][0]["effects"][0]["effect"]["trigger"], "bass");
+        assert_eq!(old["presets"][0]["effects"][1]["effect"]["target"], "bass");
     }
 }
