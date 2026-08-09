@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Frontend checks and embedded assets
+        working-directory: frontend
+        run: |
+          npm run lint
+          npm run build
+      - name: Rust formatting
+        run: cargo fmt -- --check
+      - name: Rust lint
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Rust tests
+        run: cargo test
+      - name: Portable release
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RGBMusikHub-windows-x64
+          path: target/release/rgb-musik-hub.exe
+

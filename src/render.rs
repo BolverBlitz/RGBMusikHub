@@ -1,0 +1,559 @@
+use crate::{colorchord::dominant_notes, dsp::AudioSnapshot, model::*};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Rgbw {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub w: u8,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ControllerFrame {
+    pub controller_id: Uuid,
+    pub pixels: Vec<Rgbw>,
+}
+
+#[derive(Default)]
+struct GroupState {
+    smoothed: f32,
+    particles: Vec<Particle>,
+    last_note_event: u64,
+}
+struct Particle {
+    position: f32,
+    direction: f32,
+    note: Option<u8>,
+    age: f32,
+}
+
+#[derive(Default)]
+pub struct Renderer {
+    states: HashMap<Uuid, GroupState>,
+}
+
+impl Renderer {
+    pub fn render(
+        &mut self,
+        config: &AppConfig,
+        snapshot: &AudioSnapshot,
+        dt: f32,
+    ) -> Vec<ControllerFrame> {
+        let (Some(layout_id), Some(preset_id)) = (config.active_layout_id, config.active_preset_id)
+        else {
+            return vec![];
+        };
+        let Some(layout) = config.layouts.iter().find(|l| l.id == layout_id) else {
+            return vec![];
+        };
+        let Some(preset) = config
+            .presets
+            .iter()
+            .find(|p| p.id == preset_id && p.layout_id == layout.id)
+        else {
+            return vec![];
+        };
+        let mut frames: HashMap<Uuid, Vec<Rgbw>> = config
+            .controllers
+            .iter()
+            .map(|c| (c.id, vec![Rgbw::default(); c.led_count as usize]))
+            .collect();
+        let strip_map: HashMap<_, _> = layout.strips.iter().map(|s| (s.id, s)).collect();
+        for assignment in &preset.effects {
+            let Some(group) = layout.groups.iter().find(|g| g.id == assignment.group_id) else {
+                continue;
+            };
+            let mapping = group_mapping(group, &strip_map);
+            let colors = self.render_effect(
+                group.id,
+                &assignment.effect,
+                mapping.len(),
+                snapshot,
+                dt,
+                preset.master_brightness,
+            );
+            for ((controller_id, index), color) in mapping.into_iter().zip(colors) {
+                if let Some(frame) = frames.get_mut(&controller_id)
+                    && let Some(pixel) = frame.get_mut(index as usize)
+                {
+                    *pixel = color;
+                }
+            }
+        }
+        frames
+            .into_iter()
+            .map(|(controller_id, pixels)| ControllerFrame {
+                controller_id,
+                pixels,
+            })
+            .collect()
+    }
+
+    fn render_effect(
+        &mut self,
+        group_id: Uuid,
+        effect: &Effect,
+        len: usize,
+        snapshot: &AudioSnapshot,
+        dt: f32,
+        master: f32,
+    ) -> Vec<Rgbw> {
+        if len == 0 {
+            return vec![];
+        }
+        let common = effect.common();
+        let raw = ((snapshot.band_level(common.low_hz, common.high_hz) - common.noise_gate)
+            .max(0.0)
+            * common.sensitivity
+            * 5.0)
+            .clamp(0.0, 1.0);
+        let state = self.states.entry(group_id).or_default();
+        let smoothing = if raw > state.smoothed {
+            common.attack
+        } else {
+            common.release
+        };
+        state.smoothed += (raw - state.smoothed) * smoothing.clamp(0.0, 1.0);
+        match effect {
+            Effect::Amplitude {
+                origin,
+                origin_position,
+                ..
+            } => (0..len)
+                .map(|i| {
+                    let distance = amplitude_distance(*origin, *origin_position, i, len);
+                    if *origin == Origin::Full || distance <= state.smoothed {
+                        color_at_position(common, distance, state.smoothed, master)
+                    } else {
+                        Rgbw::default()
+                    }
+                })
+                .collect(),
+            Effect::Spectrum { mapping, .. } => (0..len)
+                .map(|i| {
+                    let position = match mapping {
+                        SpectrumMapping::Linear => (i as f32 + 0.5) / len as f32,
+                        SpectrumMapping::Mirror => {
+                            (((i as f32 + 0.5) / len as f32 - 0.5).abs() * 2.0).clamp(0.0, 1.0)
+                        }
+                    };
+                    let hz = log_frequency(common.low_hz, common.high_hz, position);
+                    let value = ((snapshot.frequency_level(hz) - common.noise_gate).max(0.0)
+                        * common.sensitivity
+                        * 4.0)
+                        .clamp(0.0, 1.0);
+                    color_at(common, value, master)
+                })
+                .collect(),
+            Effect::ColorChord {
+                note_colors,
+                peak_threshold,
+                ..
+            } => {
+                let mut peaks = dominant_notes(&snapshot.colorchord_chroma, *peak_threshold, 6);
+                // Pitch order is deterministic, so color regions do not jump around
+                // when their relative loudness changes between frames.
+                peaks.sort_unstable();
+                let weights: Vec<_> = peaks
+                    .iter()
+                    .map(|&note| {
+                        (snapshot.colorchord_chroma[note as usize] * common.sensitivity)
+                            .clamp(0.0, 1.0)
+                            .powf(1.35)
+                    })
+                    .collect();
+                let total = weights.iter().sum::<f32>();
+                if total <= 1.0e-6 || state.smoothed <= 1.0e-4 {
+                    vec![Rgbw::default(); len]
+                } else {
+                    (0..len)
+                        .map(|index| {
+                            let target = (index as f32 + 0.5) / len as f32 * total;
+                            let mut accumulated = 0.0;
+                            let mut selected = peaks[peaks.len() - 1];
+                            for (&note, &weight) in peaks.iter().zip(&weights) {
+                                accumulated += weight;
+                                if target <= accumulated {
+                                    selected = note;
+                                    break;
+                                }
+                            }
+                            let intensity =
+                                snapshot.colorchord_chroma[selected as usize] * state.smoothed;
+                            rgb_to_rgbw(
+                                note_colors[selected as usize].map(|value| value as f32 / 255.0),
+                                common,
+                                master * intensity,
+                            )
+                        })
+                        .collect()
+                }
+            }
+            Effect::NoteFlow {
+                origin,
+                speed,
+                trail,
+                analyzer,
+                note_colors,
+                ..
+            } => {
+                let notes = match analyzer {
+                    NoteAnalyzer::AdaptiveFft => &snapshot.notes,
+                    NoteAnalyzer::ColorChord => &snapshot.colorchord_notes,
+                };
+                if !notes.is_empty() && snapshot.event_id != state.last_note_event {
+                    state.last_note_event = snapshot.event_id;
+                    for &note in notes {
+                        spawn_particle(state, *origin, Some(note));
+                    }
+                }
+                for particle in &mut state.particles {
+                    particle.position += particle.direction * speed.max(0.01) * dt;
+                    particle.age += dt;
+                }
+                state
+                    .particles
+                    .retain(|p| (-*trail..=1.0 + *trail).contains(&p.position) && p.age < 8.0);
+                let mut out = vec![Rgbw::default(); len];
+                for (i, pixel) in out.iter_mut().enumerate() {
+                    let pos = if len == 1 {
+                        0.5
+                    } else {
+                        i as f32 / (len - 1) as f32
+                    };
+                    let mut rgb = [0.0f32; 3];
+                    for particle in &state.particles {
+                        let strength = (1.0 - (pos - particle.position).abs() / trail.max(0.005))
+                            .clamp(0.0, 1.0);
+                        let particle_color = particle
+                            .note
+                            .map(|note| {
+                                note_colors[note as usize].map(|channel| channel as f32 / 255.0)
+                            })
+                            .unwrap_or_else(|| gradient(&common.gradient, pos));
+                        for channel in 0..3 {
+                            rgb[channel] = rgb[channel].max(particle_color[channel] * strength);
+                        }
+                    }
+                    *pixel = rgb_to_rgbw(rgb, common, master);
+                }
+                out
+            }
+        }
+    }
+}
+
+fn spawn_particle(state: &mut GroupState, origin: Origin, note: Option<u8>) {
+    match origin {
+        Origin::Right => state.particles.push(Particle {
+            position: 1.0,
+            direction: -1.0,
+            note,
+            age: 0.0,
+        }),
+        Origin::Center => {
+            state.particles.push(Particle {
+                position: 0.5,
+                direction: -1.0,
+                note,
+                age: 0.0,
+            });
+            state.particles.push(Particle {
+                position: 0.5,
+                direction: 1.0,
+                note,
+                age: 0.0,
+            });
+        }
+        _ => state.particles.push(Particle {
+            position: 0.0,
+            direction: 1.0,
+            note,
+            age: 0.0,
+        }),
+    }
+}
+
+fn group_mapping(group: &LedGroup, strips: &HashMap<Uuid, &Strip>) -> Vec<(Uuid, u16)> {
+    let mut result = vec![];
+    let mut mapped = HashSet::new();
+    for span in &group.spans {
+        let Some(strip) = strips.get(&span.strip_id) else {
+            continue;
+        };
+        let locals: Box<dyn Iterator<Item = u16>> = if span.reverse {
+            Box::new((span.start..span.start + span.length).rev())
+        } else {
+            Box::new(span.start..span.start + span.length)
+        };
+        for local in locals {
+            let physical = match strip.direction {
+                IndexDirection::Forward => strip.start_index + local,
+                IndexDirection::Reverse => strip.start_index + strip.length - 1 - local,
+            };
+            if mapped.insert((strip.controller_id, physical)) {
+                result.push((strip.controller_id, physical));
+            }
+        }
+    }
+    result
+}
+
+fn log_frequency(low: f32, high: f32, position: f32) -> f32 {
+    let low = low.max(1.0);
+    let high = high.max(low + 1.0);
+    low * (high / low).powf(position.clamp(0.0, 1.0))
+}
+
+fn amplitude_distance(origin: Origin, origin_position: f32, index: usize, len: usize) -> f32 {
+    if len <= 1 || origin == Origin::Full {
+        return if origin == Origin::Full && len > 1 {
+            index as f32 / (len - 1) as f32
+        } else {
+            0.0
+        };
+    }
+    let end = (len - 1) as f32;
+    match origin {
+        Origin::Left => index as f32 / end,
+        Origin::Right => (end - index as f32) / end,
+        Origin::Center => {
+            let start = (origin_position.clamp(0.0, 1.0) * end).round();
+            let maximum = start.max(end - start).max(1.0);
+            (index as f32 - start).abs() / maximum
+        }
+        Origin::Full => unreachable!(),
+    }
+}
+
+fn gradient(stops: &[GradientStop], value: f32) -> [f32; 3] {
+    if stops.is_empty() {
+        return [value; 3];
+    }
+    let mut ordered = stops.to_vec();
+    ordered.sort_by(|a, b| a.position.total_cmp(&b.position));
+    let value = value.clamp(0.0, 1.0);
+    let upper = ordered
+        .iter()
+        .position(|s| s.position >= value)
+        .unwrap_or(ordered.len() - 1);
+    if upper == 0 {
+        return ordered[0].color.map(|c| c as f32 / 255.0);
+    }
+    let (a, b) = (&ordered[upper - 1], &ordered[upper]);
+    let t = ((value - a.position) / (b.position - a.position).max(f32::EPSILON)).clamp(0.0, 1.0);
+    std::array::from_fn(|i| {
+        (a.color[i] as f32 + (b.color[i] as f32 - a.color[i] as f32) * t) / 255.0
+    })
+}
+
+fn color_at(common: &CommonEffect, value: f32, master: f32) -> Rgbw {
+    color_at_position(common, value, value, master)
+}
+
+fn color_at_position(
+    common: &CommonEffect,
+    gradient_position: f32,
+    intensity: f32,
+    master: f32,
+) -> Rgbw {
+    rgb_to_rgbw(
+        gradient(&common.gradient, gradient_position),
+        common,
+        master * intensity,
+    )
+}
+fn rgb_to_rgbw(mut rgb: [f32; 3], common: &CommonEffect, master: f32) -> Rgbw {
+    let scale = (common.brightness * master).clamp(0.0, 1.0);
+    let white = rgb.iter().copied().fold(1.0, f32::min) * common.white_mix.clamp(0.0, 1.0);
+    for c in &mut rgb {
+        *c = (*c - white).max(0.0);
+    }
+    Rgbw {
+        r: (rgb[0] * scale * 255.0).round() as u8,
+        g: (rgb[1] * scale * 255.0).round() as u8,
+        b: (rgb[2] * scale * 255.0).round() as u8,
+        w: (white * scale * 255.0).round() as u8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn white_extraction() {
+        let common = CommonEffect {
+            white_mix: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            rgb_to_rgbw([1.0, 1.0, 1.0], &common, 1.0),
+            Rgbw {
+                r: 0,
+                g: 0,
+                b: 0,
+                w: 255
+            }
+        );
+    }
+    #[test]
+    fn mapping_respects_both_reversals() {
+        let sid = Uuid::new_v4();
+        let cid = Uuid::new_v4();
+        let strip = Strip {
+            id: sid,
+            name: "s".into(),
+            controller_id: cid,
+            output_index: None,
+            start_index: 10,
+            length: 4,
+            direction: IndexDirection::Reverse,
+            points: vec![Point { x: 0., y: 0. }, Point { x: 1., y: 0. }],
+        };
+        let map = HashMap::from([(sid, &strip)]);
+        let group = LedGroup {
+            id: Uuid::new_v4(),
+            name: "g".into(),
+            spans: vec![GroupSpan {
+                strip_id: sid,
+                start: 1,
+                length: 2,
+                reverse: true,
+            }],
+        };
+        assert_eq!(group_mapping(&group, &map), vec![(cid, 11), (cid, 12)]);
+    }
+
+    #[test]
+    fn mapping_deduplicates_parallel_outputs() {
+        let cid = Uuid::new_v4();
+        let first = Strip {
+            id: Uuid::new_v4(),
+            name: "left".into(),
+            controller_id: cid,
+            output_index: Some(0),
+            start_index: 300,
+            length: 3,
+            direction: IndexDirection::Forward,
+            points: vec![Point { x: 0., y: 0. }, Point { x: 1., y: 0. }],
+        };
+        let second = Strip {
+            id: Uuid::new_v4(),
+            name: "right".into(),
+            output_index: Some(1),
+            ..first.clone()
+        };
+        let map = HashMap::from([(first.id, &first), (second.id, &second)]);
+        let group = LedGroup {
+            id: Uuid::new_v4(),
+            name: "sides".into(),
+            spans: vec![
+                GroupSpan {
+                    strip_id: first.id,
+                    start: 0,
+                    length: 3,
+                    reverse: false,
+                },
+                GroupSpan {
+                    strip_id: second.id,
+                    start: 0,
+                    length: 3,
+                    reverse: false,
+                },
+            ],
+        };
+
+        assert_eq!(
+            group_mapping(&group, &map),
+            vec![(cid, 300), (cid, 301), (cid, 302)]
+        );
+    }
+
+    #[test]
+    fn amplitude_uses_configurable_origin_and_spatial_gradient() {
+        assert_eq!(amplitude_distance(Origin::Center, 0.25, 150, 600), 0.0);
+        assert!((amplitude_distance(Origin::Center, 0.25, 0, 600) - 1.0 / 3.0).abs() < 0.002);
+        assert_eq!(amplitude_distance(Origin::Center, 0.25, 599, 600), 1.0);
+
+        let common = CommonEffect {
+            gradient: vec![
+                GradientStop {
+                    position: 0.0,
+                    color: [255, 0, 0],
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: [0, 0, 255],
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(color_at_position(&common, 0.0, 1.0, 1.0).r, 255);
+        assert_eq!(color_at_position(&common, 1.0, 1.0, 1.0).b, 255);
+    }
+
+    #[test]
+    fn colorchord_allocates_more_leds_to_stronger_notes() {
+        let mut chroma = [0.0; 12];
+        chroma[0] = 1.0;
+        chroma[4] = 0.5;
+        let snapshot = AudioSnapshot {
+            level: 1.0,
+            sample_rate: 48_000,
+            spectrum: vec![1.0; crate::dsp::FFT_SIZE / 2],
+            colorchord_chroma: chroma,
+            ..Default::default()
+        };
+        let mut colors = [[0; 3]; 12];
+        colors[0] = [255, 0, 0];
+        colors[4] = [0, 255, 0];
+        let effect = Effect::ColorChord {
+            common: CommonEffect {
+                noise_gate: 0.0,
+                ..Default::default()
+            },
+            note_colors: colors,
+            peak_threshold: 0.2,
+        };
+
+        let output = Renderer::default().render_effect(
+            Uuid::new_v4(),
+            &effect,
+            30,
+            &snapshot,
+            1.0 / 30.0,
+            1.0,
+        );
+        let red = output.iter().filter(|pixel| pixel.r > pixel.g).count();
+        let green = output.iter().filter(|pixel| pixel.g > pixel.r).count();
+        assert!(red > green);
+        assert_eq!(red + green, 30);
+    }
+
+    #[test]
+    fn noteflow_can_use_colorchord_note_events() {
+        let snapshot = AudioSnapshot {
+            colorchord_notes: vec![9],
+            event_id: 1,
+            ..Default::default()
+        };
+        let mut colors = [[0; 3]; 12];
+        colors[9] = [255, 0, 0];
+        let effect = Effect::NoteFlow {
+            common: CommonEffect::default(),
+            origin: Origin::Left,
+            speed: 0.35,
+            trail: 0.2,
+            onset_threshold: 0.25,
+            analyzer: NoteAnalyzer::ColorChord,
+            note_colors: colors,
+        };
+
+        let output =
+            Renderer::default().render_effect(Uuid::new_v4(), &effect, 20, &snapshot, 0.0, 1.0);
+        assert!(output[0].r > 0);
+    }
+}

@@ -1,0 +1,35 @@
+import { describe, expect, it } from 'vitest'
+import { makeEffect, noteColors } from './types'
+
+describe('effect defaults', () => {
+  it('creates a centered amplitude effect with a complete gradient', () => {
+    const effect = makeEffect('amplitude')
+    expect(effect.type).toBe('amplitude')
+    expect(effect.common.gradient[0].position).toBe(0)
+    expect(effect.common.gradient.at(-1)?.position).toBe(1)
+    if (effect.type === 'amplitude') {
+      expect(effect.origin).toBe('center')
+      expect(effect.origin_position).toBe(.5)
+    }
+  })
+
+  it('provides all twelve chromatic note colors', () => {
+    const effect = makeEffect('note_flow')
+    expect(noteColors).toHaveLength(12)
+    if (effect.type === 'note_flow') {
+      expect(effect.note_colors).toHaveLength(12)
+      expect(effect.onset_threshold).toBeGreaterThan(0)
+      expect(effect.analyzer).toBe('adaptive_fft')
+    }
+  })
+
+  it('creates a ColorChord mode with a chromatic palette', () => {
+    const effect = makeEffect('color_chord')
+    expect(effect.type).toBe('color_chord')
+    if (effect.type === 'color_chord') {
+      expect(effect.note_colors).toHaveLength(12)
+      expect(effect.peak_threshold).toBeCloseTo(.24)
+    }
+  })
+
+})

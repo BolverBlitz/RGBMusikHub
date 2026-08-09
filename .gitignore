@@ -30,3 +30,10 @@
 *.exe
 *.out
 *.app
+
+# Rust / frontend build output
+/target/
+/frontend/node_modules/
+/frontend/dist/*
+!/frontend/dist/.gitkeep
+*.log
