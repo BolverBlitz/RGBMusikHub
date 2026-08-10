@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 8;
+pub const CONFIG_SCHEMA_VERSION: u32 = 10;
 pub const MAX_LEDS_PER_CONTROLLER: u16 = 16_384;
 
 fn default_udp_port() -> u16 {
@@ -19,6 +19,12 @@ fn default_origin_position() -> f32 {
 }
 fn default_colorchord_peak_threshold() -> f32 {
     0.24
+}
+fn default_note_sections() -> [NoteSection; 12] {
+    std::array::from_fn(|index| NoteSection {
+        start: index as f32 / 12.0,
+        end: (index + 1) as f32 / 12.0,
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,6 +174,21 @@ pub enum PercussionColorStyle {
     Gradient,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteColorMode {
+    #[default]
+    ColorWheel,
+    Custom,
+    White,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct NoteSection {
+    pub start: f32,
+    pub end: f32,
+}
+
 fn default_percussion_color() -> [u8; 3] {
     [255, 70, 15]
 }
@@ -247,6 +268,16 @@ pub enum Effect {
         #[serde(default = "default_colorchord_peak_threshold")]
         peak_threshold: f32,
     },
+    NoteSegments {
+        common: CommonEffect,
+        note_colors: [[u8; 3]; 12],
+        #[serde(default = "default_note_sections")]
+        note_sections: [NoteSection; 12],
+        #[serde(default)]
+        color_mode: NoteColorMode,
+        #[serde(default = "default_colorchord_peak_threshold")]
+        peak_threshold: f32,
+    },
     Percussion {
         common: CommonEffect,
         #[serde(default)]
@@ -300,6 +331,7 @@ impl Effect {
             Self::Amplitude { common, .. }
             | Self::Spectrum { common, .. }
             | Self::ColorChord { common, .. }
+            | Self::NoteSegments { common, .. }
             | Self::Percussion { common, .. }
             | Self::Beat { common, .. }
             | Self::NoteFlow { common, .. } => common,
@@ -561,6 +593,19 @@ impl AppConfig {
                             Effect::ColorChord { peak_threshold, .. }
                                 if !peak_threshold.is_finite()
                                     || !(0.05..=1.0).contains(peak_threshold)
+                        )
+                        || matches!(
+                            &assignment.effect,
+                            Effect::NoteSegments { peak_threshold, note_sections, .. }
+                                if !peak_threshold.is_finite()
+                                    || !(0.05..=1.0).contains(peak_threshold)
+                                    || note_sections.iter().any(|section| {
+                                        !section.start.is_finite()
+                                            || !section.end.is_finite()
+                                            || !(0.0..1.0).contains(&section.start)
+                                            || !(0.0..=1.0).contains(&section.end)
+                                            || section.end <= section.start
+                                    })
                         )
                         || matches!(
                             &assignment.effect,

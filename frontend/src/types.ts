@@ -14,10 +14,13 @@ export type FlowTrigger = 'notes' | 'bass' | 'drums' | 'both' | 'beat'
 export type PercussionTarget = 'bass' | 'drums' | 'both'
 export type PercussionColorStyle = 'solid' | 'gradient'
 export type BeatDivision = 'beat' | 'half_beat' | 'quarter_beat' | 'auto'
+export type NoteColorMode = 'color_wheel' | 'custom' | 'white'
+export interface NoteSection { start: number; end: number }
 export type Effect =
   | { type: 'amplitude'; common: CommonEffect; origin: Origin; origin_position: number }
   | { type: 'spectrum'; common: CommonEffect; mapping: 'linear' | 'mirror' }
   | { type: 'color_chord'; common: CommonEffect; note_colors: number[][]; peak_threshold: number }
+  | { type: 'note_segments'; common: CommonEffect; note_colors: number[][]; note_sections: NoteSection[]; color_mode: NoteColorMode; peak_threshold: number }
   | { type: 'percussion'; common: CommonEffect; target: PercussionTarget; color_style: PercussionColorStyle; solid_color: [number,number,number] }
   | { type: 'beat'; common: CommonEffect; division: BeatDivision; color_style: PercussionColorStyle; solid_color: [number,number,number]; pulse_decay: number }
   | { type: 'note_flow'; common: CommonEffect; origin: Origin; speed: number; trail: number; onset_threshold: number; analyzer: NoteAnalyzer; trigger: FlowTrigger; beat_division: BeatDivision; color_style: PercussionColorStyle; solid_color: [number,number,number]; note_colors: number[][] }
@@ -36,10 +39,12 @@ export const defaultCommon = (): CommonEffect => ({
   gradient: [{position:0,color:[0,0,0]},{position:.35,color:[0,80,255]},{position:.7,color:[180,0,255]},{position:1,color:[255,40,0]}]
 })
 export const noteColors = [[255,55,55],[255,120,30],[255,190,20],[210,255,30],[90,255,40],[20,255,140],[10,235,255],[20,130,255],[90,70,255],[170,50,255],[235,40,220],[255,45,130]]
+export const noteSections = Array.from({length:12},(_,index)=>({start:index/12,end:(index+1)/12}))
 export const makeEffect = (type: Effect['type']): Effect => {
   if (type === 'amplitude') return {type, common:defaultCommon(), origin:'center', origin_position:.5}
   if (type === 'spectrum') return {type, common:defaultCommon(), mapping:'mirror'}
-  if (type === 'color_chord') return {type, common:defaultCommon(), peak_threshold:.24, note_colors:noteColors}
+  if (type === 'color_chord') return {type, common:defaultCommon(), peak_threshold:.24, note_colors:noteColors.map(color=>[...color])}
+  if (type === 'note_segments') return {type, common:defaultCommon(), peak_threshold:.24, note_colors:noteColors.map(color=>[...color]), note_sections:noteSections.map(section=>({...section})), color_mode:'color_wheel'}
   if (type === 'percussion') return {type, common:defaultCommon(), target:'both', color_style:'solid', solid_color:[255,70,15]}
   if (type === 'beat') return {type, common:defaultCommon(), division:'auto', color_style:'solid', solid_color:[255,70,15], pulse_decay:.1}
   return {type, common:defaultCommon(), origin:'left', speed:.35, trail:.12, onset_threshold:.25, analyzer:'adaptive_fft', trigger:'notes', beat_division:'auto', color_style:'solid', solid_color:[255,70,15], note_colors:noteColors}

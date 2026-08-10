@@ -71,7 +71,7 @@ impl ConfigStore {
 }
 
 fn migrate(value: &mut serde_json::Value, from: u32) -> Result<()> {
-    if !matches!(from, 1..=7) {
+    if !matches!(from, 1..=9) {
         bail!("Keine Migration für Konfigurationsschema {from} verfügbar");
     }
     let root = value
@@ -192,6 +192,42 @@ fn migrate(value: &mut serde_json::Value, from: u32) -> Result<()> {
             }
         }
     }
+    if from == 9
+        && let Some(presets) = root
+            .get_mut("presets")
+            .and_then(|value| value.as_array_mut())
+    {
+        let sections = serde_json::Value::Array(
+            (0..12)
+                .map(|index| {
+                    serde_json::json!({
+                        "start": index as f32 / 12.0,
+                        "end": (index + 1) as f32 / 12.0
+                    })
+                })
+                .collect(),
+        );
+        for effect in presets
+            .iter_mut()
+            .filter_map(|preset| preset.get_mut("effects")?.as_array_mut())
+            .flatten()
+            .filter_map(|assignment| assignment.get_mut("effect")?.as_object_mut())
+            .filter(|effect| {
+                effect.get("type").and_then(|value| value.as_str()) == Some("color_chord")
+            })
+        {
+            effect.insert(
+                "type".into(),
+                serde_json::Value::String("note_segments".into()),
+            );
+            effect
+                .entry("color_mode")
+                .or_insert_with(|| serde_json::Value::String("color_wheel".into()));
+            effect
+                .entry("note_sections")
+                .or_insert_with(|| sections.clone());
+        }
+    }
     Ok(())
 }
 
@@ -253,7 +289,7 @@ mod tests {
 
         migrate(&mut old, 3).unwrap();
 
-        assert_eq!(old["schema_version"], 8);
+        assert_eq!(old["schema_version"], 10);
         let threshold = old["presets"][0]["effects"][0]["effect"]["onset_threshold"]
             .as_f64()
             .unwrap();
@@ -275,7 +311,7 @@ mod tests {
 
         migrate(&mut old, 4).unwrap();
 
-        assert_eq!(old["schema_version"], 8);
+        assert_eq!(old["schema_version"], 10);
         assert_eq!(
             old["presets"][0]["effects"][0]["effect"]["onset_threshold"],
             0.25
@@ -298,7 +334,7 @@ mod tests {
 
         migrate(&mut old, 5).unwrap();
 
-        assert_eq!(old["schema_version"], 8);
+        assert_eq!(old["schema_version"], 10);
         assert_eq!(
             old["presets"][0]["effects"][0]["effect"]["trigger"],
             "notes"
@@ -325,7 +361,7 @@ mod tests {
 
         migrate(&mut old, 6).unwrap();
 
-        assert_eq!(old["schema_version"], 8);
+        assert_eq!(old["schema_version"], 10);
         assert_eq!(old["presets"][0]["effects"][0]["effect"]["trigger"], "bass");
         assert_eq!(old["presets"][0]["effects"][1]["effect"]["target"], "bass");
     }
@@ -341,7 +377,7 @@ mod tests {
 
         migrate(&mut old, 7).unwrap();
 
-        assert_eq!(old["schema_version"], 8);
+        assert_eq!(old["schema_version"], 10);
         assert_eq!(
             old["presets"][0]["effects"][0]["effect"]["trigger"],
             "notes"
@@ -349,6 +385,50 @@ mod tests {
         assert_eq!(
             old["presets"][0]["effects"][0]["effect"]["beat_division"],
             "auto"
+        );
+    }
+
+    #[test]
+    fn migrates_v9_segment_style_colorchord_to_note_segments() {
+        let mut old = serde_json::json!({
+            "schema_version": 9,
+            "presets": [{"effects": [{"effect": {
+                "type": "color_chord",
+                "peak_threshold": 0.24
+            }}]}]
+        });
+
+        migrate(&mut old, 9).unwrap();
+
+        let effect = &old["presets"][0]["effects"][0]["effect"];
+        assert_eq!(old["schema_version"], 10);
+        assert_eq!(effect["type"], "note_segments");
+        assert_eq!(effect["color_mode"], "color_wheel");
+        assert_eq!(effect["note_sections"].as_array().unwrap().len(), 12);
+        assert_eq!(effect["note_sections"][0]["start"], 0.0);
+        assert_eq!(effect["note_sections"][11]["end"], 1.0);
+    }
+
+    #[test]
+    fn keeps_original_v8_colorchord_as_colorchord() {
+        let mut old = serde_json::json!({
+            "schema_version": 8,
+            "presets": [{"effects": [{"effect": {
+                "type": "color_chord",
+                "peak_threshold": 0.24
+            }}]}]
+        });
+
+        migrate(&mut old, 8).unwrap();
+
+        assert_eq!(
+            old["presets"][0]["effects"][0]["effect"]["type"],
+            "color_chord"
+        );
+        assert!(
+            old["presets"][0]["effects"][0]["effect"]
+                .get("note_sections")
+                .is_none()
         );
     }
 }

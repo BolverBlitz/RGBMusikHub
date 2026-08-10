@@ -34,6 +34,19 @@ describe('effect defaults', () => {
     }
   })
 
+  it('creates independent fixed note segments', () => {
+    const effect = makeEffect('note_segments')
+    expect(effect.type).toBe('note_segments')
+    if (effect.type === 'note_segments') {
+      expect(effect.note_colors).toHaveLength(12)
+      expect(effect.note_sections).toHaveLength(12)
+      expect(effect.note_sections[0]).toEqual({start:0,end:1/12})
+      expect(effect.note_sections[11]).toEqual({start:11/12,end:1})
+      expect(effect.color_mode).toBe('color_wheel')
+      expect(effect.peak_threshold).toBeCloseTo(.24)
+    }
+  })
+
   it('creates a full-strip percussion effect with automatic balanced defaults', () => {
     const effect = makeEffect('percussion')
     expect(effect.type).toBe('percussion')

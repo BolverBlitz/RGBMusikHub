@@ -159,8 +159,6 @@ impl Renderer {
                 ..
             } => {
                 let mut peaks = dominant_notes(&snapshot.colorchord_chroma, *peak_threshold, 6);
-                // Pitch order is deterministic, so color regions do not jump around
-                // when their relative loudness changes between frames.
                 peaks.sort_unstable();
                 let weights: Vec<_> = peaks
                     .iter()
@@ -193,6 +191,62 @@ impl Renderer {
                                 common,
                                 master * intensity,
                             )
+                        })
+                        .collect()
+                }
+            }
+            Effect::NoteSegments {
+                note_colors,
+                note_sections,
+                color_mode,
+                peak_threshold,
+                ..
+            } => {
+                let peaks = dominant_notes(&snapshot.colorchord_chroma, *peak_threshold, 12);
+                if peaks.is_empty() || state.smoothed <= 1.0e-4 {
+                    vec![Rgbw::default(); len]
+                } else {
+                    (0..len)
+                        .map(|index| {
+                            let position = (index as f32 + 0.5) / len as f32;
+                            let selected = peaks
+                                .iter()
+                                .copied()
+                                .filter(|note| {
+                                    let section = note_sections[*note as usize];
+                                    position >= section.start
+                                        && (position < section.end
+                                            || section.end >= 1.0 && position <= 1.0)
+                                })
+                                .max_by(|left, right| {
+                                    snapshot.colorchord_chroma[*left as usize]
+                                        .total_cmp(&snapshot.colorchord_chroma[*right as usize])
+                                });
+                            let Some(note) = selected else {
+                                return Rgbw::default();
+                            };
+                            let intensity = (snapshot.colorchord_chroma[note as usize]
+                                * common.sensitivity
+                                * state.smoothed)
+                                .clamp(0.0, 1.0);
+                            match color_mode {
+                                NoteColorMode::ColorWheel => rgb_to_rgbw(
+                                    note_wheel_rgb(note as usize),
+                                    common,
+                                    master * intensity,
+                                ),
+                                NoteColorMode::Custom => rgb_to_rgbw(
+                                    note_colors[note as usize].map(|value| value as f32 / 255.0),
+                                    common,
+                                    master * intensity,
+                                ),
+                                NoteColorMode::White => Rgbw {
+                                    w: (255.0 * common.brightness * master * intensity)
+                                        .clamp(0.0, 255.0)
+                                        .round() as u8,
+                                    ..Rgbw::default()
+                                },
+                            }
                         })
                         .collect()
                 }
@@ -532,6 +586,24 @@ fn rgb_to_rgbw(mut rgb: [f32; 3], common: &CommonEffect, master: f32) -> Rgbw {
     }
 }
 
+fn note_wheel_rgb(note: usize) -> [f32; 3] {
+    const COLORS: [[u8; 3]; 12] = [
+        [255, 55, 55],
+        [255, 120, 30],
+        [255, 190, 20],
+        [210, 255, 30],
+        [90, 255, 40],
+        [20, 255, 140],
+        [10, 235, 255],
+        [20, 130, 255],
+        [90, 70, 255],
+        [170, 50, 255],
+        [235, 40, 220],
+        [255, 45, 130],
+    ];
+    COLORS[note % 12].map(|channel| channel as f32 / 255.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,7 +742,6 @@ mod tests {
             note_colors: colors,
             peak_threshold: 0.2,
         };
-
         let output = Renderer::default().render_effect(
             Uuid::new_v4(),
             &effect,
@@ -683,6 +754,97 @@ mod tests {
         let green = output.iter().filter(|pixel| pixel.g > pixel.r).count();
         assert!(red > green);
         assert_eq!(red + green, 30);
+    }
+
+    #[test]
+    fn note_segments_map_notes_to_configured_sections() {
+        let mut chroma = [0.0; 12];
+        chroma[0] = 1.0;
+        chroma[4] = 0.5;
+        let snapshot = AudioSnapshot {
+            level: 1.0,
+            sample_rate: 48_000,
+            spectrum: vec![1.0; crate::dsp::FFT_SIZE / 2],
+            colorchord_chroma: chroma,
+            ..Default::default()
+        };
+        let mut colors = [[0; 3]; 12];
+        colors[0] = [255, 0, 0];
+        colors[4] = [0, 255, 0];
+        let mut sections = std::array::from_fn(|index| NoteSection {
+            start: index as f32 / 12.0,
+            end: (index + 1) as f32 / 12.0,
+        });
+        sections[0] = NoteSection {
+            start: 0.0,
+            end: 0.5,
+        };
+        sections[4] = NoteSection {
+            start: 0.5,
+            end: 1.0,
+        };
+        let effect = Effect::NoteSegments {
+            common: CommonEffect {
+                noise_gate: 0.0,
+                ..Default::default()
+            },
+            note_colors: colors,
+            note_sections: sections,
+            color_mode: NoteColorMode::Custom,
+            peak_threshold: 0.2,
+        };
+
+        let output = Renderer::default().render_effect(
+            Uuid::new_v4(),
+            &effect,
+            30,
+            &snapshot,
+            1.0 / 30.0,
+            1.0,
+        );
+        let red = output.iter().filter(|pixel| pixel.r > pixel.g).count();
+        let green = output.iter().filter(|pixel| pixel.g > pixel.r).count();
+        assert_eq!(red, 15);
+        assert_eq!(green, 15);
+    }
+
+    #[test]
+    fn note_segments_white_mode_uses_only_the_white_channel() {
+        let mut chroma = [0.0; 12];
+        chroma[0] = 1.0;
+        let snapshot = AudioSnapshot {
+            level: 1.0,
+            sample_rate: 48_000,
+            spectrum: vec![1.0; crate::dsp::FFT_SIZE / 2],
+            colorchord_chroma: chroma,
+            ..Default::default()
+        };
+        let effect = Effect::NoteSegments {
+            common: CommonEffect {
+                noise_gate: 0.0,
+                ..Default::default()
+            },
+            note_colors: [[0; 3]; 12],
+            note_sections: std::array::from_fn(|_| NoteSection {
+                start: 0.0,
+                end: 1.0,
+            }),
+            color_mode: NoteColorMode::White,
+            peak_threshold: 0.2,
+        };
+        let output = Renderer::default().render_effect(
+            Uuid::new_v4(),
+            &effect,
+            8,
+            &snapshot,
+            1.0 / 30.0,
+            1.0,
+        );
+        assert!(
+            output
+                .iter()
+                .all(|pixel| pixel.w > 0 && pixel.r == 0 && pixel.g == 0 && pixel.b == 0)
+        );
     }
 
     #[test]
