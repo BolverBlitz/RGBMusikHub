@@ -25,6 +25,7 @@ struct GroupState {
     last_note_event: u64,
     last_bass_event: u64,
     last_drum_event: u64,
+    last_beat_event: u64,
 }
 struct Particle {
     position: f32,
@@ -225,12 +226,44 @@ impl Renderer {
                     })
                     .collect()
             }
+            Effect::Beat {
+                division,
+                color_style,
+                solid_color,
+                pulse_decay,
+                ..
+            } => {
+                state.pulse *= (-dt.max(0.0) / pulse_decay.max(0.03)).exp();
+                if let Some(strength) = beat_event(state, *division, snapshot) {
+                    let adjusted = (strength * common.sensitivity.max(0.1).sqrt()).clamp(0.0, 1.0);
+                    if adjusted >= percussion_threshold(common.sensitivity) {
+                        state.pulse = state.pulse.max(adjusted);
+                    }
+                }
+                (0..len)
+                    .map(|index| {
+                        let position = if len <= 1 {
+                            0.5
+                        } else {
+                            index as f32 / (len - 1) as f32
+                        };
+                        let rgb = match color_style {
+                            PercussionColorStyle::Solid => {
+                                solid_color.map(|channel| channel as f32 / 255.0)
+                            }
+                            PercussionColorStyle::Gradient => gradient(&common.gradient, position),
+                        };
+                        rgb_to_rgbw(rgb, common, master * state.pulse)
+                    })
+                    .collect()
+            }
             Effect::NoteFlow {
                 origin,
                 speed,
                 trail,
                 analyzer,
                 trigger,
+                beat_division,
                 color_style,
                 solid_color,
                 note_colors,
@@ -247,12 +280,21 @@ impl Renderer {
                             spawn_particle(state, *origin, Some(note), 1.0);
                         }
                     }
+                } else if *trigger == FlowTrigger::Beat {
+                    if let Some(strength) = beat_event(state, *beat_division, snapshot) {
+                        let adjusted =
+                            (strength * common.sensitivity.max(0.1).sqrt()).clamp(0.0, 1.0);
+                        if adjusted >= percussion_threshold(common.sensitivity) {
+                            spawn_particle(state, *origin, None, adjusted);
+                        }
+                    }
                 } else {
                     let target = match trigger {
                         FlowTrigger::Bass => PercussionTarget::Bass,
                         FlowTrigger::Drums => PercussionTarget::Drums,
                         FlowTrigger::Both => PercussionTarget::Both,
                         FlowTrigger::Notes => unreachable!(),
+                        FlowTrigger::Beat => unreachable!(),
                     };
                     for strength in percussion_events(state, target, snapshot) {
                         if strength >= percussion_threshold(common.sensitivity) {
@@ -362,6 +404,29 @@ fn percussion_events(
         strengths.push(snapshot.drum_strength);
     }
     strengths
+}
+
+fn beat_event(
+    state: &mut GroupState,
+    division: BeatDivision,
+    snapshot: &AudioSnapshot,
+) -> Option<f32> {
+    if snapshot.beat_event_id == 0 || snapshot.beat_event_id == state.last_beat_event {
+        return None;
+    }
+    state.last_beat_event = snapshot.beat_event_id;
+    let factor = match division {
+        BeatDivision::Beat => 1,
+        BeatDivision::HalfBeat => 2,
+        BeatDivision::QuarterBeat => 4,
+        BeatDivision::Auto => snapshot.beat_auto_division.clamp(1, 4),
+    };
+    let selected = match factor {
+        4 => true,
+        2 => snapshot.beat_tick.is_multiple_of(2),
+        _ => snapshot.beat_tick == 0,
+    };
+    selected.then_some(snapshot.beat_strength)
 }
 
 fn group_mapping(group: &LedGroup, strips: &HashMap<Uuid, &Strip>) -> Vec<(Uuid, u16)> {
@@ -637,6 +702,7 @@ mod tests {
             onset_threshold: 0.25,
             analyzer: NoteAnalyzer::ColorChord,
             trigger: FlowTrigger::Notes,
+            beat_division: BeatDivision::Auto,
             color_style: PercussionColorStyle::Solid,
             solid_color: [255, 70, 15],
             note_colors: colors,
@@ -697,6 +763,77 @@ mod tests {
     }
 
     #[test]
+    fn beat_effect_filters_ticks_and_decays_without_retriggering() {
+        let effect = Effect::Beat {
+            common: CommonEffect::default(),
+            division: BeatDivision::HalfBeat,
+            color_style: PercussionColorStyle::Solid,
+            solid_color: [0, 255, 0],
+            pulse_decay: 0.1,
+        };
+        let mut renderer = Renderer::default();
+        let group = Uuid::new_v4();
+        let ignored = AudioSnapshot {
+            beat_event_id: 1,
+            beat_strength: 1.0,
+            beat_tick: 1,
+            ..Default::default()
+        };
+        assert!(
+            renderer
+                .render_effect(group, &effect, 8, &ignored, 0.0, 1.0)
+                .iter()
+                .all(|pixel| *pixel == Rgbw::default())
+        );
+
+        let selected = AudioSnapshot {
+            beat_event_id: 2,
+            beat_strength: 1.0,
+            beat_tick: 2,
+            ..Default::default()
+        };
+        let flash = renderer.render_effect(group, &effect, 8, &selected, 0.0, 1.0);
+        assert!(flash.iter().all(|pixel| pixel.g == 255));
+
+        let decay = renderer.render_effect(group, &effect, 8, &selected, 0.1, 1.0);
+        assert!(decay.iter().all(|pixel| pixel.g > 0 && pixel.g < 255));
+        assert_eq!(renderer.states[&group].last_beat_event, 2);
+    }
+
+    #[test]
+    fn automatic_beat_grid_launches_one_noteflow_particle_per_event() {
+        let snapshot = AudioSnapshot {
+            beat_event_id: 9,
+            beat_strength: 1.0,
+            beat_tick: 1,
+            beat_auto_division: 4,
+            ..Default::default()
+        };
+        let effect = Effect::NoteFlow {
+            common: CommonEffect::default(),
+            origin: Origin::Left,
+            speed: 0.35,
+            trail: 0.2,
+            onset_threshold: 0.25,
+            analyzer: NoteAnalyzer::AdaptiveFft,
+            trigger: FlowTrigger::Beat,
+            beat_division: BeatDivision::Auto,
+            color_style: PercussionColorStyle::Solid,
+            solid_color: [0, 255, 0],
+            note_colors: [[0; 3]; 12],
+        };
+        let mut renderer = Renderer::default();
+        let group = Uuid::new_v4();
+
+        let output = renderer.render_effect(group, &effect, 20, &snapshot, 0.0, 1.0);
+        assert!(output[0].g > 0);
+        assert_eq!(renderer.states[&group].particles.len(), 1);
+
+        renderer.render_effect(group, &effect, 20, &snapshot, 0.0, 1.0);
+        assert_eq!(renderer.states[&group].particles.len(), 1);
+    }
+
+    #[test]
     fn noteflow_spawns_solid_particle_from_drum_event() {
         let snapshot = AudioSnapshot {
             drum_event_id: 7,
@@ -711,6 +848,7 @@ mod tests {
             onset_threshold: 0.25,
             analyzer: NoteAnalyzer::AdaptiveFft,
             trigger: FlowTrigger::Drums,
+            beat_division: BeatDivision::Auto,
             color_style: PercussionColorStyle::Solid,
             solid_color: [0, 255, 0],
             note_colors: [[0; 3]; 12],

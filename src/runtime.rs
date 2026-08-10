@@ -32,6 +32,12 @@ pub struct LiveMessage {
     pub drum_strength: f32,
     pub bass_event_id: u64,
     pub drum_event_id: u64,
+    pub beat_bpm: f32,
+    pub beat_confidence: f32,
+    pub beat_strength: f32,
+    pub beat_event_id: u64,
+    pub beat_tick: u8,
+    pub beat_auto_division: u8,
     pub spectrum: Vec<f32>,
     pub chroma: [f32; 12],
     pub notes: Vec<u8>,
@@ -54,6 +60,12 @@ impl Default for LiveMessage {
             drum_strength: 0.0,
             bass_event_id: 0,
             drum_event_id: 0,
+            beat_bpm: 0.0,
+            beat_confidence: 0.0,
+            beat_strength: 0.0,
+            beat_event_id: 0,
+            beat_tick: 0,
+            beat_auto_division: 1,
             spectrum: vec![],
             chroma: [0.0; 12],
             notes: vec![],
@@ -188,7 +200,31 @@ impl Runtime {
                         let now = Instant::now(); let dt = now.duration_since(last_frame).as_secs_f32(); last_frame = now;
                         let cfg = config.read().clone();
                         let frames = renderer.render(&cfg, &snapshot, dt);
-                        let preview = LiveMessage { running: true, level: snapshot.level, onset_strength: snapshot.onset_strength, bass_confidence: snapshot.bass_confidence, drum_confidence: snapshot.drum_confidence, bass_strength: snapshot.bass_strength, drum_strength: snapshot.drum_strength, bass_event_id: snapshot.bass_event_id, drum_event_id: snapshot.drum_event_id, spectrum: downsample(&snapshot.spectrum, 64), chroma: snapshot.chroma, notes: snapshot.notes.clone(), colorchord_chroma: snapshot.colorchord_chroma, colorchord_notes: snapshot.colorchord_notes.clone(), event_id: snapshot.event_id, frames: frames.clone(), error: None };
+                        let preview = LiveMessage {
+                            running: true,
+                            level: snapshot.level,
+                            onset_strength: snapshot.onset_strength,
+                            bass_confidence: snapshot.bass_confidence,
+                            drum_confidence: snapshot.drum_confidence,
+                            bass_strength: snapshot.bass_strength,
+                            drum_strength: snapshot.drum_strength,
+                            bass_event_id: snapshot.bass_event_id,
+                            drum_event_id: snapshot.drum_event_id,
+                            beat_bpm: snapshot.beat_bpm,
+                            beat_confidence: snapshot.beat_confidence,
+                            beat_strength: snapshot.beat_strength,
+                            beat_event_id: snapshot.beat_event_id,
+                            beat_tick: snapshot.beat_tick,
+                            beat_auto_division: snapshot.beat_auto_division,
+                            spectrum: downsample(&snapshot.spectrum, 64),
+                            chroma: snapshot.chroma,
+                            notes: snapshot.notes.clone(),
+                            colorchord_chroma: snapshot.colorchord_chroma,
+                            colorchord_notes: snapshot.colorchord_notes.clone(),
+                            event_id: snapshot.event_id,
+                            frames: frames.clone(),
+                            error: None,
+                        };
                         let _ = live.send(preview);
                         network_tx.send_replace(Some((cfg.controllers.clone(), frames)));
                     }

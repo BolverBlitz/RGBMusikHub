@@ -21,6 +21,7 @@ describe('effect defaults', () => {
       expect(effect.onset_threshold).toBeGreaterThan(0)
       expect(effect.analyzer).toBe('adaptive_fft')
       expect(effect.trigger).toBe('notes')
+      expect(effect.beat_division).toBe('auto')
     }
   })
 
@@ -40,6 +41,16 @@ describe('effect defaults', () => {
       expect(effect.target).toBe('both')
       expect(effect.color_style).toBe('solid')
       expect(effect.solid_color).toEqual([255, 70, 15])
+    }
+  })
+
+  it('creates a live beat-synced full-strip effect', () => {
+    const effect = makeEffect('beat')
+    expect(effect.type).toBe('beat')
+    if (effect.type === 'beat') {
+      expect(effect.division).toBe('auto')
+      expect(effect.color_style).toBe('solid')
+      expect(effect.pulse_decay).toBeCloseTo(.1)
     }
   })
 

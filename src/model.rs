@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 7;
+pub const CONFIG_SCHEMA_VERSION: u32 = 8;
 pub const MAX_LEDS_PER_CONTROLLER: u16 = 16_384;
 
 fn default_udp_port() -> u16 {
@@ -138,6 +138,17 @@ pub enum FlowTrigger {
     Bass,
     Drums,
     Both,
+    Beat,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BeatDivision {
+    Beat,
+    HalfBeat,
+    QuarterBeat,
+    #[default]
+    Auto,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -159,6 +170,10 @@ pub enum PercussionColorStyle {
 
 fn default_percussion_color() -> [u8; 3] {
     [255, 70, 15]
+}
+
+fn default_beat_decay() -> f32 {
+    0.10
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -241,6 +256,17 @@ pub enum Effect {
         #[serde(default = "default_percussion_color")]
         solid_color: [u8; 3],
     },
+    Beat {
+        common: CommonEffect,
+        #[serde(default)]
+        division: BeatDivision,
+        #[serde(default)]
+        color_style: PercussionColorStyle,
+        #[serde(default = "default_percussion_color")]
+        solid_color: [u8; 3],
+        #[serde(default = "default_beat_decay")]
+        pulse_decay: f32,
+    },
     NoteFlow {
         common: CommonEffect,
         origin: Origin,
@@ -251,6 +277,8 @@ pub enum Effect {
         analyzer: NoteAnalyzer,
         #[serde(default)]
         trigger: FlowTrigger,
+        #[serde(default)]
+        beat_division: BeatDivision,
         #[serde(default)]
         color_style: PercussionColorStyle,
         #[serde(default = "default_percussion_color")]
@@ -273,6 +301,7 @@ impl Effect {
             | Self::Spectrum { common, .. }
             | Self::ColorChord { common, .. }
             | Self::Percussion { common, .. }
+            | Self::Beat { common, .. }
             | Self::NoteFlow { common, .. } => common,
         }
     }
@@ -532,6 +561,12 @@ impl AppConfig {
                             Effect::ColorChord { peak_threshold, .. }
                                 if !peak_threshold.is_finite()
                                     || !(0.05..=1.0).contains(peak_threshold)
+                        )
+                        || matches!(
+                            &assignment.effect,
+                            Effect::Beat { pulse_decay, .. }
+                                if !pulse_decay.is_finite()
+                                    || !(0.03..=0.5).contains(pulse_decay)
                         )
                         || matches!(
                             &assignment.effect,

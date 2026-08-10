@@ -71,7 +71,7 @@ impl ConfigStore {
 }
 
 fn migrate(value: &mut serde_json::Value, from: u32) -> Result<()> {
-    if !matches!(from, 1..=6) {
+    if !matches!(from, 1..=7) {
         bail!("Keine Migration für Konfigurationsschema {from} verfügbar");
     }
     let root = value
@@ -148,6 +148,9 @@ fn migrate(value: &mut serde_json::Value, from: u32) -> Result<()> {
                 effect
                     .entry("trigger")
                     .or_insert_with(|| serde_json::Value::String("notes".into()));
+                effect
+                    .entry("beat_division")
+                    .or_insert_with(|| serde_json::Value::String("auto".into()));
                 effect
                     .entry("color_style")
                     .or_insert_with(|| serde_json::Value::String("solid".into()));
@@ -250,7 +253,7 @@ mod tests {
 
         migrate(&mut old, 3).unwrap();
 
-        assert_eq!(old["schema_version"], 7);
+        assert_eq!(old["schema_version"], 8);
         let threshold = old["presets"][0]["effects"][0]["effect"]["onset_threshold"]
             .as_f64()
             .unwrap();
@@ -272,7 +275,7 @@ mod tests {
 
         migrate(&mut old, 4).unwrap();
 
-        assert_eq!(old["schema_version"], 7);
+        assert_eq!(old["schema_version"], 8);
         assert_eq!(
             old["presets"][0]["effects"][0]["effect"]["onset_threshold"],
             0.25
@@ -295,7 +298,7 @@ mod tests {
 
         migrate(&mut old, 5).unwrap();
 
-        assert_eq!(old["schema_version"], 7);
+        assert_eq!(old["schema_version"], 8);
         assert_eq!(
             old["presets"][0]["effects"][0]["effect"]["trigger"],
             "notes"
@@ -322,8 +325,30 @@ mod tests {
 
         migrate(&mut old, 6).unwrap();
 
-        assert_eq!(old["schema_version"], 7);
+        assert_eq!(old["schema_version"], 8);
         assert_eq!(old["presets"][0]["effects"][0]["effect"]["trigger"], "bass");
         assert_eq!(old["presets"][0]["effects"][1]["effect"]["target"], "bass");
+    }
+
+    #[test]
+    fn migrates_v7_noteflow_with_automatic_beat_division_without_changing_trigger() {
+        let mut old = serde_json::json!({
+            "schema_version": 7,
+            "presets": [{"effects": [{"effect": {
+                "type": "note_flow", "trigger": "notes", "onset_threshold": 0.25
+            }}]}]
+        });
+
+        migrate(&mut old, 7).unwrap();
+
+        assert_eq!(old["schema_version"], 8);
+        assert_eq!(
+            old["presets"][0]["effects"][0]["effect"]["trigger"],
+            "notes"
+        );
+        assert_eq!(
+            old["presets"][0]["effects"][0]["effect"]["beat_division"],
+            "auto"
+        );
     }
 }

@@ -1,7 +1,7 @@
 use crate::colorchord::{ChromaticAnalyzer, dominant_notes};
 use rustfft::{FftPlanner, num_complex::Complex};
 use serde::Serialize;
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 pub const FFT_SIZE: usize = 4096;
 
@@ -15,6 +15,12 @@ pub struct AudioSnapshot {
     pub drum_strength: f32,
     pub bass_event_id: u64,
     pub drum_event_id: u64,
+    pub beat_bpm: f32,
+    pub beat_confidence: f32,
+    pub beat_strength: f32,
+    pub beat_event_id: u64,
+    pub beat_tick: u8,
+    pub beat_auto_division: u8,
     pub sample_rate: u32,
     pub spectrum: Vec<f32>,
     pub chroma: [f32; 12],
@@ -371,6 +377,283 @@ impl BassFluxDetector {
     }
 }
 
+struct BeatTracker {
+    sample_rate: u32,
+    hop_size: usize,
+    history: VecDeque<f32>,
+    frame: u64,
+    frames_until_estimate: usize,
+    period_frames: f32,
+    next_tick_frame: f64,
+    next_tick_position: u8,
+    locked: bool,
+    bpm: f32,
+    confidence: f32,
+    strength: f32,
+    event_id: u64,
+    tick: u8,
+    auto_division: u8,
+    auto_candidate: u8,
+    auto_candidate_beats: u8,
+    grid_activity: [f32; 4],
+    activity_peak: f32,
+    level_floor: f32,
+    level_peak: f32,
+    level_initialized: bool,
+    quiet_frames: usize,
+}
+
+impl BeatTracker {
+    fn new(sample_rate: u32, hop_size: usize) -> Self {
+        Self {
+            sample_rate,
+            hop_size: hop_size.max(1),
+            history: VecDeque::new(),
+            frame: 0,
+            frames_until_estimate: 0,
+            period_frames: 0.0,
+            next_tick_frame: 0.0,
+            next_tick_position: 0,
+            locked: false,
+            bpm: 0.0,
+            confidence: 0.0,
+            strength: 0.0,
+            event_id: 0,
+            tick: 0,
+            auto_division: 1,
+            auto_candidate: 1,
+            auto_candidate_beats: 0,
+            grid_activity: [0.0; 4],
+            activity_peak: 0.0,
+            level_floor: 0.0,
+            level_peak: 0.000_01,
+            level_initialized: false,
+            quiet_frames: 0,
+        }
+    }
+
+    fn hop_seconds(&self) -> f32 {
+        self.hop_size as f32 / self.sample_rate.max(1) as f32
+    }
+
+    fn process(&mut self, onset: f32, rms: f32) {
+        self.frame = self.frame.saturating_add(1);
+        let onset = onset.clamp(0.0, 1.0);
+        self.history.push_back(onset);
+        let max_history = (8.0 / self.hop_seconds()).round().max(1.0) as usize;
+        while self.history.len() > max_history {
+            self.history.pop_front();
+        }
+
+        if !self.level_initialized {
+            self.level_floor = rms;
+            self.level_peak = rms.max(0.000_01);
+            self.level_initialized = true;
+        }
+        let floor_alpha = if rms < self.level_floor { 0.08 } else { 0.002 };
+        self.level_floor += (rms - self.level_floor) * floor_alpha;
+        self.level_peak = rms
+            .max(self.level_peak * 0.997)
+            .max(self.level_floor + 0.000_01);
+        let level_strength = ((rms - self.level_floor)
+            / (self.level_peak - self.level_floor).max(0.000_01))
+        .clamp(0.0, 1.0);
+        let activity = onset.max(level_strength * 0.55);
+        let activity_decay = (-self.hop_seconds() / 0.035).exp();
+        self.activity_peak = activity.max(self.activity_peak * activity_decay);
+
+        if onset > 0.05 || rms > self.level_floor + 0.000_5 {
+            self.quiet_frames = 0;
+        } else {
+            self.quiet_frames = self.quiet_frames.saturating_add(1);
+        }
+        if self.quiet_frames as f32 * self.hop_seconds() > 0.75 {
+            self.confidence *= 0.98;
+        }
+
+        if self.frames_until_estimate == 0 {
+            self.update_tempo();
+            self.frames_until_estimate = (0.25 / self.hop_seconds()).round().max(1.0) as usize;
+        } else {
+            self.frames_until_estimate -= 1;
+        }
+
+        if !self.locked || self.period_frames <= 0.0 {
+            return;
+        }
+        let tick_interval = self.period_frames as f64 / 4.0;
+        while self.frame as f64 >= self.next_tick_frame {
+            let position = self.next_tick_position;
+            self.tick = position;
+            self.event_id = self.event_id.wrapping_add(1).max(1);
+            self.strength = ((self.activity_peak * 0.72 + level_strength * 0.28) * self.confidence)
+                .clamp(0.0, 1.0);
+            self.grid_activity[position as usize] =
+                self.grid_activity[position as usize] * 0.72 + self.activity_peak * 0.28;
+            if position == 0 {
+                self.update_auto_division();
+            }
+            self.next_tick_position = (position + 1) % 4;
+            self.next_tick_frame += tick_interval;
+        }
+    }
+
+    fn update_tempo(&mut self) {
+        let minimum_history = (2.0 / self.hop_seconds()).round() as usize;
+        let peak_count = self.history.iter().filter(|&&value| value >= 0.20).count();
+        if self.history.len() < minimum_history || peak_count < 4 {
+            return;
+        }
+        let values: Vec<f32> = self.history.iter().copied().collect();
+        let min_lag = (60.0 / (220.0 * self.hop_seconds())).round().max(2.0) as usize;
+        let max_lag = (60.0 / (60.0 * self.hop_seconds())).round() as usize;
+        let mut best_lag = 0usize;
+        let mut best_score = 0.0f32;
+        for lag in min_lag..=max_lag.min(values.len() / 2) {
+            let score = normalized_autocorrelation(&values, lag)
+                + normalized_autocorrelation(&values, lag * 2) * 0.45
+                + normalized_autocorrelation(&values, lag * 3) * 0.20;
+            // Prefer the faster grid when half- and double-time scores are
+            // effectively tied. Missing intermediate onsets still favor the
+            // slower, genuinely supported candidate.
+            if score > best_score * 1.02 || (best_lag == 0 && score > best_score) {
+                best_score = score;
+                best_lag = lag;
+            }
+        }
+        // Autocorrelation often reports half-time for music with equally strong
+        // alternating beats. Promote to the faster pulse only when the half-lag
+        // itself has substantial direct support; this keeps genuine slow music
+        // at its original tempo.
+        loop {
+            let half = best_lag as f32 * 0.5;
+            let candidates = [half.floor() as usize, half.ceil() as usize];
+            let Some((faster_lag, faster_correlation)) = candidates
+                .into_iter()
+                .filter(|&lag| lag >= min_lag)
+                .map(|lag| (lag, normalized_autocorrelation(&values, lag)))
+                .max_by(|left, right| left.1.total_cmp(&right.1))
+            else {
+                break;
+            };
+            let direct = normalized_autocorrelation(&values, best_lag);
+            if faster_correlation < direct * 0.70 {
+                break;
+            }
+            best_lag = faster_lag;
+            best_score = faster_correlation
+                + normalized_autocorrelation(&values, best_lag * 2) * 0.45
+                + normalized_autocorrelation(&values, best_lag * 3) * 0.20;
+        }
+        if best_lag == 0 || best_score < 0.22 {
+            self.confidence *= 0.9;
+            return;
+        }
+
+        let measured_bpm = 60.0 / (best_lag as f32 * self.hop_seconds());
+        let measured_confidence = ((best_score - 0.18) / 0.90).clamp(0.0, 1.0);
+        let anchor = strongest_phase_anchor(&values, best_lag, self.frame);
+        if !self.locked {
+            self.period_frames = best_lag as f32;
+            self.bpm = measured_bpm;
+            self.confidence = measured_confidence;
+            self.next_tick_frame = anchor + self.period_frames as f64;
+            self.next_tick_position = 0;
+            self.locked = true;
+            return;
+        }
+
+        self.bpm += (measured_bpm - self.bpm) * 0.12;
+        self.period_frames = 60.0 / (self.bpm * self.hop_seconds());
+        self.confidence += (measured_confidence - self.confidence) * 0.18;
+        let tick_interval = self.period_frames as f64 / 4.0;
+        let predicted_next_base = if self.next_tick_position == 0 {
+            self.next_tick_frame
+        } else {
+            self.next_tick_frame + (4 - self.next_tick_position) as f64 * tick_interval
+        };
+        let mut desired_next_base = anchor;
+        while desired_next_base <= self.frame as f64 {
+            desired_next_base += self.period_frames as f64;
+        }
+        let mut phase_error = desired_next_base - predicted_next_base;
+        let period = self.period_frames as f64;
+        phase_error -= (phase_error / period).round() * period;
+        self.next_tick_frame += phase_error.clamp(-tick_interval, tick_interval) * 0.18;
+    }
+
+    fn update_auto_division(&mut self) {
+        let base = self.grid_activity[0].max(0.05);
+        let quarter = self.grid_activity[1].max(self.grid_activity[3]);
+        let half = self.grid_activity[2];
+        let desired = if quarter >= 0.24 && quarter >= base * 0.34 {
+            4
+        } else if half >= 0.22 && half >= base * 0.32 {
+            2
+        } else {
+            1
+        };
+        if desired == self.auto_candidate {
+            self.auto_candidate_beats = self.auto_candidate_beats.saturating_add(1);
+        } else {
+            self.auto_candidate = desired;
+            self.auto_candidate_beats = 1;
+        }
+        if self.auto_candidate_beats >= 3 {
+            self.auto_division = desired;
+        }
+        for activity in &mut self.grid_activity {
+            *activity *= 0.94;
+        }
+    }
+}
+
+fn normalized_autocorrelation(values: &[f32], lag: usize) -> f32 {
+    if lag == 0 || lag >= values.len() {
+        return 0.0;
+    }
+    let mut product = 0.0;
+    let mut left_energy = 0.0;
+    let mut right_energy = 0.0;
+    for index in lag..values.len() {
+        let left = values[index];
+        let center = index - lag;
+        let start = center.saturating_sub(1);
+        let end = (center + 1).min(values.len() - 1);
+        let right = values[start..=end].iter().copied().fold(0.0, f32::max);
+        product += left * right;
+        left_energy += left * left;
+        right_energy += right * right;
+    }
+    product / (left_energy * right_energy).sqrt().max(1.0e-9)
+}
+
+fn strongest_phase_anchor(values: &[f32], period: usize, current_frame: u64) -> f64 {
+    let mut phase_scores = vec![0.0f32; period.max(1)];
+    for (index, &value) in values.iter().enumerate() {
+        let recency = 0.55 + 0.45 * index as f32 / values.len().max(1) as f32;
+        let weighted = value * value * recency;
+        let phase = index % period;
+        phase_scores[phase] += weighted;
+        phase_scores[(phase + period - 1) % period] += weighted * 0.35;
+        phase_scores[(phase + 1) % period] += weighted * 0.35;
+    }
+    let best_phase = phase_scores
+        .iter()
+        .enumerate()
+        .max_by(|left, right| left.1.total_cmp(right.1))
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let start_frame = current_frame
+        .saturating_add(1)
+        .saturating_sub(values.len() as u64);
+    let mut anchor = start_frame as f64 + best_phase as f64;
+    while anchor + period as f64 <= current_frame as f64 {
+        anchor += period as f64;
+    }
+    anchor
+}
+
 #[derive(Default)]
 struct PercussionSnapshot {
     bass_confidence: f32,
@@ -395,6 +678,7 @@ struct PercussionDetector {
     window: Vec<f32>,
     previous: Vec<f32>,
     bass: BassFluxDetector,
+    beat: BeatTracker,
     onset_mean: f32,
     onset_peak: f32,
     initialized: bool,
@@ -420,6 +704,7 @@ impl PercussionDetector {
                 .collect(),
             previous: vec![0.0; PERCUSSION_FFT_SIZE / 2],
             bass: BassFluxDetector::new(sample_rate),
+            beat: BeatTracker::new(sample_rate, PERCUSSION_HOP_SIZE),
             onset_mean: 0.0,
             onset_peak: 0.000_01,
             initialized: false,
@@ -518,6 +803,7 @@ impl PercussionDetector {
             .sqrt();
         let hop_peak = hop.iter().map(|sample| sample.abs()).fold(0.0, f32::max);
         let crest = hop_peak / hop_rms.max(0.000_01);
+        self.beat.process(onset_salience, hop_rms);
         let transient_bins = active_bins[1] + active_bins[2];
         let transient_density = transient_bins as f32 / (bins[1] + bins[2]).max(1) as f32;
         let spectral_flatness = if flatness_bins == 0 {
@@ -810,6 +1096,12 @@ impl Analyzer {
             drum_strength: self.percussion.state.drum_strength,
             bass_event_id: self.percussion.state.bass_event_id,
             drum_event_id: self.percussion.state.drum_event_id,
+            beat_bpm: self.percussion.beat.bpm,
+            beat_confidence: self.percussion.beat.confidence,
+            beat_strength: self.percussion.beat.strength,
+            beat_event_id: self.percussion.beat.event_id,
+            beat_tick: self.percussion.beat.tick,
+            beat_auto_division: self.percussion.beat.auto_division,
             sample_rate: self.sample_rate,
             spectrum,
             chroma,
@@ -1260,6 +1552,92 @@ mod tests {
             "confirmed bass latency was {:.1} ms",
             consumed as f32 / sample_rate as f32 * 1_000.0
         );
+    }
+
+    fn periodic_beat_tracker_at_rate(
+        sample_rate: u32,
+        bpm: f32,
+        subdivision: u8,
+        seconds: f32,
+    ) -> BeatTracker {
+        let hop_size = 256;
+        let mut tracker = BeatTracker::new(sample_rate, hop_size);
+        let hop_seconds = hop_size as f32 / sample_rate as f32;
+        let interval_frames = 60.0 / bpm / subdivision as f32 / hop_seconds;
+        let total_frames = (seconds / hop_seconds) as usize;
+        let mut next_onset = 0.45 / hop_seconds;
+        let mut onset_index = 0usize;
+        for frame in 0..total_frames {
+            let hit = frame as f32 + 0.5 >= next_onset;
+            let downbeat = hit && onset_index.is_multiple_of(subdivision as usize);
+            if hit {
+                next_onset += interval_frames;
+                onset_index += 1;
+            }
+            let onset = if downbeat {
+                1.0
+            } else if hit {
+                0.58
+            } else {
+                0.0
+            };
+            tracker.process(
+                onset,
+                if downbeat {
+                    0.42
+                } else if hit {
+                    0.24
+                } else {
+                    0.012
+                },
+            );
+        }
+        tracker
+    }
+
+    fn periodic_beat_tracker(bpm: f32, subdivision: u8, seconds: f32) -> BeatTracker {
+        periodic_beat_tracker_at_rate(48_000, bpm, subdivision, seconds)
+    }
+
+    #[test]
+    fn beat_tracker_locks_to_fast_hardcore_tempo() {
+        let tracker = periodic_beat_tracker(180.0, 1, 8.0);
+        assert!((tracker.bpm - 180.0).abs() <= 4.0, "bpm={}", tracker.bpm);
+        assert!(tracker.confidence >= 0.45);
+        assert!(tracker.event_id >= 12);
+        assert_eq!(tracker.auto_division, 1);
+    }
+
+    #[test]
+    fn beat_tracker_auto_selects_sixteenth_grid_for_dense_onsets() {
+        let tracker = periodic_beat_tracker(180.0, 4, 8.0);
+        assert!((tracker.bpm - 180.0).abs() <= 4.0, "bpm={}", tracker.bpm);
+        assert!(tracker.confidence >= 0.45);
+        assert_eq!(tracker.auto_division, 4);
+    }
+
+    #[test]
+    fn beat_tracker_supports_common_audio_sample_rates() {
+        for sample_rate in [44_100, 48_000, 96_000] {
+            let tracker = periodic_beat_tracker_at_rate(sample_rate, 174.0, 1, 8.0);
+            assert!(
+                (tracker.bpm - 174.0).abs() <= 4.0,
+                "sample_rate={sample_rate}, bpm={}",
+                tracker.bpm
+            );
+            assert!(tracker.confidence >= 0.4);
+        }
+    }
+
+    #[test]
+    fn beat_tracker_does_not_invent_a_tempo_in_silence() {
+        let mut tracker = BeatTracker::new(48_000, 256);
+        for _ in 0..1_500 {
+            tracker.process(0.0, 0.0);
+        }
+        assert!(!tracker.locked);
+        assert_eq!(tracker.event_id, 0);
+        assert_eq!(tracker.confidence, 0.0);
     }
 
     #[test]

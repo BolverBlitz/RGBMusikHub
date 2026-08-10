@@ -10,22 +10,24 @@ export interface Layout { id: UUID; name: string; strips: Strip[]; groups: LedGr
 export interface GradientStop { position: number; color: [number, number, number] }
 export interface CommonEffect { low_hz: number; high_hz: number; sensitivity: number; noise_gate: number; attack: number; release: number; brightness: number; white_mix: number; gradient: GradientStop[] }
 export type NoteAnalyzer = 'adaptive_fft' | 'color_chord'
-export type FlowTrigger = 'notes' | 'bass' | 'drums' | 'both'
+export type FlowTrigger = 'notes' | 'bass' | 'drums' | 'both' | 'beat'
 export type PercussionTarget = 'bass' | 'drums' | 'both'
 export type PercussionColorStyle = 'solid' | 'gradient'
+export type BeatDivision = 'beat' | 'half_beat' | 'quarter_beat' | 'auto'
 export type Effect =
   | { type: 'amplitude'; common: CommonEffect; origin: Origin; origin_position: number }
   | { type: 'spectrum'; common: CommonEffect; mapping: 'linear' | 'mirror' }
   | { type: 'color_chord'; common: CommonEffect; note_colors: number[][]; peak_threshold: number }
   | { type: 'percussion'; common: CommonEffect; target: PercussionTarget; color_style: PercussionColorStyle; solid_color: [number,number,number] }
-  | { type: 'note_flow'; common: CommonEffect; origin: Origin; speed: number; trail: number; onset_threshold: number; analyzer: NoteAnalyzer; trigger: FlowTrigger; color_style: PercussionColorStyle; solid_color: [number,number,number]; note_colors: number[][] }
+  | { type: 'beat'; common: CommonEffect; division: BeatDivision; color_style: PercussionColorStyle; solid_color: [number,number,number]; pulse_decay: number }
+  | { type: 'note_flow'; common: CommonEffect; origin: Origin; speed: number; trail: number; onset_threshold: number; analyzer: NoteAnalyzer; trigger: FlowTrigger; beat_division: BeatDivision; color_style: PercussionColorStyle; solid_color: [number,number,number]; note_colors: number[][] }
 export type Origin = 'left' | 'right' | 'center' | 'full'
 export interface GroupEffect { group_id: UUID; effect: Effect }
 export interface Preset { id: UUID; layout_id: UUID; name: string; fps: 15 | 20 | 25 | 30; master_brightness: number; effects: GroupEffect[] }
 export interface AudioSettings { follow_default: boolean; endpoint_id: string | null; input_gain: number }
 export interface AppConfig { schema_version: number; controllers: Controller[]; layouts: Layout[]; presets: Preset[]; active_layout_id: UUID | null; active_preset_id: UUID | null; audio: AudioSettings; autostart: boolean }
 export interface LiveFrame { controller_id: UUID; pixels: {r:number;g:number;b:number;w:number}[] }
-export interface LiveMessage { running:boolean; level:number; onset_strength:number; bass_confidence:number; drum_confidence:number; bass_strength:number; drum_strength:number; bass_event_id:number; drum_event_id:number; spectrum:number[]; chroma:number[]; notes:number[]; colorchord_chroma:number[]; colorchord_notes:number[]; event_id:number; frames:LiveFrame[]; error:string|null }
+export interface LiveMessage { running:boolean; level:number; onset_strength:number; bass_confidence:number; drum_confidence:number; bass_strength:number; drum_strength:number; bass_event_id:number; drum_event_id:number; beat_bpm:number; beat_confidence:number; beat_strength:number; beat_event_id:number; beat_tick:number; beat_auto_division:number; spectrum:number[]; chroma:number[]; notes:number[]; colorchord_chroma:number[]; colorchord_notes:number[]; event_id:number; frames:LiveFrame[]; error:string|null }
 export interface AudioEndpoint { id:string; name:string; is_default:boolean }
 
 export const defaultCommon = (): CommonEffect => ({
@@ -39,5 +41,6 @@ export const makeEffect = (type: Effect['type']): Effect => {
   if (type === 'spectrum') return {type, common:defaultCommon(), mapping:'mirror'}
   if (type === 'color_chord') return {type, common:defaultCommon(), peak_threshold:.24, note_colors:noteColors}
   if (type === 'percussion') return {type, common:defaultCommon(), target:'both', color_style:'solid', solid_color:[255,70,15]}
-  return {type, common:defaultCommon(), origin:'left', speed:.35, trail:.12, onset_threshold:.25, analyzer:'adaptive_fft', trigger:'notes', color_style:'solid', solid_color:[255,70,15], note_colors:noteColors}
+  if (type === 'beat') return {type, common:defaultCommon(), division:'auto', color_style:'solid', solid_color:[255,70,15], pulse_decay:.1}
+  return {type, common:defaultCommon(), origin:'left', speed:.35, trail:.12, onset_threshold:.25, analyzer:'adaptive_fft', trigger:'notes', beat_division:'auto', color_style:'solid', solid_color:[255,70,15], note_colors:noteColors}
 }

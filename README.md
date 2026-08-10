@@ -10,6 +10,7 @@ RGBMusikHub analysiert den Windows-Systemton in Echtzeit und rendert musikreakti
 - Gruppen über ganze Strips oder Teilbereiche
 - Amplitude, logarithmisches Frequenzspektrum, chromatisches Noteflow und adaptive Bass-/Drum-Erkennung
 - Bass-Spektralfluss und Drum-Pulse über den ganzen Strip sowie percussion-gesteuerte Flow-Partikel
+- Echtzeit-Takt-Sync mit automatischer BPM-/Phasenerkennung, adaptiver Unterteilung und Beat-gesteuertem Noteflow
 - RGBW-Weißextraktion, Gradienten, Filter, Glättung und Live-Vorschau
 - mehrere Layouts und Presets, JSON-Import/-Export und Benutzer-Autostart
 
