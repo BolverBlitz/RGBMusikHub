@@ -5,3 +5,121 @@
 .effect-hint{color:var(--muted);font-size:10px;line-height:1.5;margin-left:120px}
 .percussion-meters{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}.percussion-meters label{font-size:11px}.percussion-meters label span{float:right;color:var(--muted)}.percussion-meters .meter{clear:both;margin-top:7px}
 .group-span{display:grid;gap:4px}.group-span>small{color:var(--muted);font-size:9px;margin-left:4px}
+
+/* Bright, neutral workspace. Colour is reserved for actions and LED output. */
+:root{color:#202632;background:#eef1f5;--panel:#fff;--line:#d5dae2;--muted:#687384;--violet:#4f5fd5;--cyan:#1c8daa}
+body{background:#eef1f5}
+aside{background:#252b35;border-right-color:#252b35}
+.brand em{color:#aeb9ff}
+.logo{border-radius:7px;background:#5969df;box-shadow:none}
+nav{gap:3px}
+nav button{color:#c3cad5;border-radius:5px}
+nav button:hover{background:#343c49;color:#fff}
+nav button.active{color:#fff;background:#3c4554;box-shadow:inset 3px 0 #91a0ff}
+.side-status{background:#303743;border-color:#444e5e;border-radius:6px}
+.side-status small{color:#aeb6c2}
+.dot.on{background:#58ce91;box-shadow:none}
+header{background:#f7f8fa;border-bottom-color:#d5dae2;backdrop-filter:none}
+header h1{color:#202632}
+header p{color:#687384}
+.content{background:#eef1f5}
+.panel{background:#fff;border-color:#d5dae2;border-radius:7px;box-shadow:0 2px 8px #222b3810}
+.panel-head small,.metrics small{color:#748093}
+.panel-head h2,.panel-head h3{color:#202632}
+.metrics article{background:#fff;border-color:#d5dae2;border-radius:7px}
+.metrics strong{color:#202632}
+.metrics .notes{color:#4f5fd5}
+.metrics p{color:#687384}
+.meter{background:#e3e7ed;border-radius:2px}
+.meter i{background:#5969df;border-radius:2px;box-shadow:none}
+button,.button{border-radius:5px}
+.primary{background:#4f5fd5;box-shadow:none}
+.primary:hover{background:#4453c3}
+.primary.stop{background:#c9445e}
+.secondary,.button.secondary{color:#303744;background:#fff;border-color:#c8ced8}
+.secondary:hover{background:#f3f5f8;border-color:#aab3c0}
+.icon{color:#354052;background:#fff;border-color:#c8ced8}
+.danger{color:#c13f58}
+.badge{color:#556174;background:#f1f3f6;border-color:#d5dae2;border-radius:4px}
+.bars{background:#f7f8fa;border-bottom-color:#d5dae2}
+.bars i{background:#5969df;box-shadow:none;border-radius:1px 1px 0 0}
+.axis{color:#748093}
+.pixels i{box-shadow:none}
+.welcome{color:#2d3542;border-color:#c9cff4;background:#f4f5ff;border-radius:6px}
+.welcome svg{color:#4f5fd5}
+input,select{color:#202632;background:#fff;border-color:#c8ced8;border-radius:4px}
+input:focus,select:focus{border-color:#5969df;box-shadow:0 0 0 3px #5969df1f}
+label{color:#5e697a}
+.toolbar{background:#fff;border-color:#d5dae2;border-radius:7px}
+.device-card{background:#fff;border-color:#d5dae2;border-radius:7px}
+.device-icon{border-radius:6px;background:#eef0ff;color:#4f5fd5}
+.title-input{color:#202632}
+.canvas{border-color:#c8ced8;border-radius:5px;background:#f8f9fb}
+.canvas-help{color:#687384}
+.canvas-help button{background:#e7e9f7;color:#414d9b}
+.strip-legend button{color:#303744;background:#fff;border-color:#c8ced8}
+.strip-legend button.selected{border-color:#5969df}
+.row-edit{border-color:#dde1e7}
+.range b,.range>span:last-child{color:#303744}
+.toggle{background:#f7f8fa;border-color:#d5dae2;border-radius:5px}
+.toggle input:checked+i{background:#5969df}
+.toggle strong{color:#202632}
+.empty{color:#687384;border-color:#b8c0cb;border-radius:7px}
+.empty h2{color:#202632}
+.gradient-editor{background:#f7f8fa;border-color:#d5dae2;border-radius:6px}
+.gradient-heading span{color:#303744}
+.gradient-track{box-shadow:none}
+.gradient-stop.selected{outline-color:#5969df66}
+.gradient-position span{color:#303744}
+.controller-strip-list .strip-preview{background:#f7f8fa;border-color:#d5dae2;border-radius:5px}
+.strip-preview-head strong{color:#303744}
+.toast{color:#4f5fd5}
+.splash h1{color:#202632}
+
+/* Cohesive mid-dark theme: brighter than the original without a light/dark split. */
+:root{color:#f0f2f5;background:#292f38;--panel:#363d48;--line:#4b5462;--muted:#aeb7c3;--violet:#8996f5;--cyan:#54bfd8}
+body{background:#292f38}
+aside{background:#2d333d;border-right-color:#454d59}
+.brand em{color:#b2bbff}
+nav button{color:#bac2cd}
+nav button:hover{background:#39414d}
+nav button.active{background:#414a58;box-shadow:inset 3px 0 #9da8ff}
+.side-status{background:#363d48;border-color:#4b5462}
+.side-status small{color:#aeb7c3}
+header{background:#303640;border-bottom-color:#4b5462}
+header h1,.panel-head h2,.panel-head h3,.metrics strong,.empty h2,.splash h1{color:#f0f2f5}
+header p,.metrics p{color:#aeb7c3}
+.content{background:#292f38}
+.panel,.metrics article,.toolbar,.device-card{background:#363d48;border-color:#4b5462;box-shadow:0 3px 10px #11151b1f}
+.panel-head small,.metrics small,.axis{color:#a1abb8}
+.metrics .notes{color:#b5bdff}
+.meter{background:#4b5360}
+.meter i{background:#8996f5}
+.secondary,.button.secondary,.icon{color:#edf0f4;background:#424a56;border-color:#5a6472}
+.secondary:hover{background:#4a5360;border-color:#707b8a}
+.badge{color:#cbd1da;background:#424a56;border-color:#596370}
+.bars{background:#303640;border-bottom-color:#505967}
+.bars i{background:#8996f5}
+.welcome{color:#e8ebf1;border-color:#626da0;background:#3b4252}
+input,select{color:#f0f2f5;background:#2d333d;border-color:#596370}
+input:focus,select:focus{border-color:#8996f5;box-shadow:0 0 0 3px #8996f52b}
+label{color:#b1bac6}
+.device-icon{background:#454b65;color:#bdc4ff}
+.title-input{color:#f0f2f5}
+.canvas{background:#303640;border-color:#596370}
+.canvas-help{color:#aeb7c3}
+.canvas-help button{color:#d8dcff;background:#474d68}
+.strip-legend button{color:#edf0f4;background:#424a56;border-color:#5a6472}
+.row-edit{border-color:#515a67}
+.range b,.range>span:last-child{color:#edf0f4}
+.toggle{background:#303640;border-color:#505967}
+.toggle strong{color:#f0f2f5}
+.empty{color:#aeb7c3;border-color:#687280}
+.gradient-editor{background:#303640;border-color:#505967}
+.gradient-heading span,.gradient-position span{color:#edf0f4}
+.controller-strip-list .strip-preview{background:#303640;border-color:#505967}
+.strip-preview-head strong{color:#edf0f4}
+.toast{color:#bdc4ff}
+.spectrum-bar{position:relative;display:flex;align-items:flex-end;flex:1;height:100%;min-width:0}
+.spectrum-bar i{display:block;flex:none;width:100%;transition:height 70ms linear}
+.spectrum-bar b{position:absolute;left:0;width:100%;height:2px;background:#f2c96d;border-radius:1px;transform:translateY(50%);transition:bottom 50ms linear}
