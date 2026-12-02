@@ -2,7 +2,7 @@ use crate::{
     audio,
     config::ConfigStore,
     dsp::{Analyzer, AudioSnapshot, apply_input_gain, downmix_interleaved},
-    model::{AppConfig, Effect},
+    model::{AppConfig, Effect, Preset},
     render::{ControllerFrame, Renderer},
     wled,
 };
@@ -14,12 +14,14 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{broadcast, mpsc},
     task::JoinHandle,
 };
+
+const VIOLIN_AUDIO_TIMEOUT: Duration = Duration::from_millis(160);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveMessage {
@@ -43,6 +45,7 @@ pub struct LiveMessage {
     pub notes: Vec<u8>,
     pub colorchord_chroma: [f32; 12],
     pub colorchord_notes: Vec<u8>,
+    pub violin_note: Option<u8>,
     pub event_id: u64,
     pub frames: Vec<ControllerFrame>,
     pub error: Option<String>,
@@ -71,6 +74,7 @@ impl Default for LiveMessage {
             notes: vec![],
             colorchord_chroma: [0.0; 12],
             colorchord_notes: vec![],
+            violin_note: None,
             event_id: 0,
             frames: vec![],
             error: None,
@@ -163,6 +167,7 @@ impl Runtime {
             let mut snapshot = AudioSnapshot::default();
             let mut renderer = Renderer::default();
             let mut last_frame = Instant::now();
+            let mut last_audio_packet = last_frame;
             let mut current_fps = 30u64;
             let mut ticker =
                 tokio::time::interval(std::time::Duration::from_millis(1000 / current_fps));
@@ -187,17 +192,44 @@ impl Runtime {
                 }
                 tokio::select! {
                     Some(chunk) = audio_rx.recv() => {
+                        let now = Instant::now();
+                        let audio_gap = now.duration_since(last_audio_packet) >= VIOLIN_AUDIO_TIMEOUT;
+                        last_audio_packet = now;
                         if analyzer_sample_rate != Some(chunk.sample_rate) {
                             analyzer = Some(Analyzer::new(chunk.sample_rate));
                             analyzer_sample_rate = Some(chunk.sample_rate);
+                            snapshot.violin_note = None;
                         }
                         let mut mono = downmix_interleaved(&chunk.samples, chunk.channels);
-                        apply_input_gain(&mut mono, config.read().audio.input_gain);
-                        let threshold = onset_threshold(&config.read());
-                        if let Some(next) = analyzer.as_mut().and_then(|a| a.push(&mono, threshold)) { snapshot = next; }
+                        let (gain, threshold, violin) = {
+                            let cfg = config.read();
+                            let preset = cfg.active_preset_id.and_then(|id| {
+                                cfg.presets.iter().find(|preset| preset.id == id)
+                            });
+                            let violin = preset.is_some_and(|preset| {
+                                preset.effects.iter().any(|assignment| matches!(
+                                    assignment.effect,
+                                    Effect::ViolinSegments { .. } | Effect::ViolinMotion { .. }
+                                ))
+                            });
+                            (cfg.audio.input_gain, onset_threshold(preset), violin)
+                        };
+                        apply_input_gain(&mut mono, gain);
+                        if let Some(analyzer) = &mut analyzer {
+                            if audio_gap {
+                                analyzer.set_violin_tracking(false);
+                            }
+                            analyzer.set_violin_tracking(violin);
+                            if let Some(next) = analyzer.push(&mono, threshold) {
+                                snapshot = next;
+                            }
+                        }
                     }
                     _ = ticker.tick() => {
                         let now = Instant::now(); let dt = now.duration_since(last_frame).as_secs_f32(); last_frame = now;
+                        if now.duration_since(last_audio_packet) >= VIOLIN_AUDIO_TIMEOUT {
+                            snapshot.violin_note = None;
+                        }
                         let cfg = config.read().clone();
                         let frames = renderer.render(&cfg, &snapshot, dt);
                         let preview = LiveMessage {
@@ -221,6 +253,7 @@ impl Runtime {
                             notes: snapshot.notes.clone(),
                             colorchord_chroma: snapshot.colorchord_chroma,
                             colorchord_notes: snapshot.colorchord_notes.clone(),
+                            violin_note: snapshot.violin_note,
                             event_id: snapshot.event_id,
                             frames: frames.clone(),
                             error: None,
@@ -247,10 +280,8 @@ impl Runtime {
     }
 }
 
-fn onset_threshold(config: &AppConfig) -> f32 {
-    config
-        .active_preset_id
-        .and_then(|id| config.presets.iter().find(|p| p.id == id))
+fn onset_threshold(preset: Option<&Preset>) -> f32 {
+    preset
         .and_then(|p| {
             p.effects
                 .iter()

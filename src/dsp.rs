@@ -3,7 +3,14 @@ use rustfft::{FftPlanner, num_complex::Complex};
 use serde::Serialize;
 use std::{collections::VecDeque, sync::Arc};
 
+mod violin;
+use violin::ViolinTracker;
+
 pub const FFT_SIZE: usize = 4096;
+
+pub(crate) fn pitch_midi(hz: f32) -> f32 {
+    69.0 + 12.0 * (hz / 440.0).log2()
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AudioSnapshot {
@@ -27,6 +34,7 @@ pub struct AudioSnapshot {
     pub notes: Vec<u8>,
     pub colorchord_chroma: [f32; 12],
     pub colorchord_notes: Vec<u8>,
+    pub violin_note: Option<u8>,
     pub event_id: u64,
 }
 
@@ -916,6 +924,7 @@ pub struct Analyzer {
     event_id: u64,
     fast_onset: FastOnsetDetector,
     percussion: PercussionDetector,
+    violin: Option<ViolinTracker>,
 }
 
 impl Analyzer {
@@ -941,6 +950,16 @@ impl Analyzer {
             event_id: 0,
             fast_onset: FastOnsetDetector::new(sample_rate),
             percussion: PercussionDetector::new(sample_rate),
+            violin: None,
+        }
+    }
+
+    pub fn set_violin_tracking(&mut self, enabled: bool) {
+        if enabled {
+            self.violin
+                .get_or_insert_with(|| ViolinTracker::new(self.sample_rate));
+        } else {
+            self.violin = None;
         }
     }
 
@@ -958,9 +977,13 @@ impl Analyzer {
         self.event_id = 0;
         self.fast_onset = FastOnsetDetector::new(sample_rate);
         self.percussion = PercussionDetector::new(sample_rate);
+        if self.violin.is_some() {
+            self.violin = Some(ViolinTracker::new(sample_rate));
+        }
     }
 
     pub fn push(&mut self, mono: &[f32], onset_threshold: f32) -> Option<AudioSnapshot> {
+        let violin_note = self.violin.as_mut().and_then(|tracker| tracker.push(mono));
         self.percussion.push(mono);
         if self
             .fast_onset
@@ -1043,7 +1066,7 @@ impl Analyzer {
             {
                 continue;
             }
-            let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+            let midi = pitch_midi(hz);
             let pitch = midi.rem_euclid(12.0);
             let lower = pitch.floor() as usize % 12;
             let fraction = pitch.fract();
@@ -1108,6 +1131,7 @@ impl Analyzer {
             notes,
             colorchord_chroma,
             colorchord_notes,
+            violin_note,
             event_id: self.event_id,
         })
     }
@@ -1653,5 +1677,37 @@ mod tests {
             detector.state.bass_event_id
         );
         assert_eq!(detector.state.drum_event_id, 0);
+    }
+}
+#[test]
+fn violin_tracking_finds_held_notes_under_stronger_overtones_and_bass() {
+    use std::f32::consts::TAU;
+
+    for sample_rate in [44_100, 48_000, 96_000, 192_000] {
+        let mut analyzer = Analyzer::new(sample_rate);
+        analyzer.set_violin_tracking(true);
+        for (note, hz) in [(55, 196.0), (69, 440.0), (81, 880.0), (93, 1760.0)] {
+            let mut phase = 0.0;
+            let samples: Vec<_> = (0..sample_rate / 3)
+                .map(|index| {
+                    let time = index as f32 / sample_rate as f32;
+                    let vibrato = 2.0_f32.powf((TAU * 5.8 * time).sin() * 0.4 / 12.0);
+                    phase += TAU * hz * vibrato / sample_rate as f32;
+                    0.025 * phase.sin()
+                        + 0.17 * (phase * 2.0).sin()
+                        + 0.09 * (phase * 3.0).sin()
+                        + 0.10 * (TAU * 73.0 * time).sin()
+                })
+                .collect();
+            for (index, packet) in samples.chunks(509).enumerate() {
+                if let Some(snapshot) = analyzer.push(packet, 0.25)
+                    && index * 509 >= sample_rate as usize / 7
+                {
+                    assert_eq!(snapshot.violin_note, Some(note), "{sample_rate} Hz");
+                }
+            }
+        }
+        let silence = vec![0.0; sample_rate as usize / 4];
+        assert_eq!(analyzer.push(&silence, 0.25).unwrap().violin_note, None);
     }
 }

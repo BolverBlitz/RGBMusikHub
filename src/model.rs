@@ -278,6 +278,12 @@ pub enum Effect {
         #[serde(default = "default_colorchord_peak_threshold")]
         peak_threshold: f32,
     },
+    ViolinSegments {
+        common: CommonEffect,
+    },
+    ViolinMotion {
+        common: CommonEffect,
+    },
     Percussion {
         common: CommonEffect,
         #[serde(default)]
@@ -332,6 +338,8 @@ impl Effect {
             | Self::Spectrum { common, .. }
             | Self::ColorChord { common, .. }
             | Self::NoteSegments { common, .. }
+            | Self::ViolinSegments { common }
+            | Self::ViolinMotion { common }
             | Self::Percussion { common, .. }
             | Self::Beat { common, .. }
             | Self::NoteFlow { common, .. } => common,

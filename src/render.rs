@@ -1,4 +1,8 @@
-use crate::{colorchord::dominant_notes, dsp::AudioSnapshot, model::*};
+use crate::{
+    colorchord::dominant_notes,
+    dsp::{AudioSnapshot, pitch_midi},
+    model::*,
+};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -26,6 +30,49 @@ struct GroupState {
     last_bass_event: u64,
     last_drum_event: u64,
     last_beat_event: u64,
+    violin_motion: ViolinMotionState,
+}
+
+#[derive(Default)]
+struct ViolinMotionState {
+    last_note: Option<u8>,
+    silence: f32,
+    offset: f32,
+    target: f32,
+    intensity: f32,
+}
+
+impl ViolinMotionState {
+    fn advance(&mut self, note: Option<u8>, intensity: f32, common: &CommonEffect, dt: f32) {
+        self.target *= (-dt / 0.75).exp();
+        if let Some(note) = note {
+            self.silence = 0.0;
+            if let Some(previous) = self.last_note {
+                let interval = f32::from(note) - f32::from(previous);
+                if interval != 0.0 {
+                    let push = (0.16 + 0.045 * (interval.abs() - 1.0)).min(0.5);
+                    let previous_target = (self.target * interval.signum()).max(0.0);
+                    self.target = (previous_target + push).min(0.5) * interval.signum();
+                }
+            } else {
+                self.offset = 0.0;
+                self.target = 0.0;
+            }
+            self.last_note = Some(note);
+        } else {
+            self.silence += dt;
+            if self.silence >= 0.25 {
+                self.last_note = None;
+            }
+        }
+        self.offset += (self.target - self.offset) * (1.0 - (-dt / 0.045).exp());
+        let response = if intensity > self.intensity {
+            common.attack
+        } else {
+            common.release
+        };
+        self.intensity += (intensity - self.intensity) * (1.0 - (1.0 - response).powf(dt * 30.0));
+    }
 }
 struct Particle {
     position: f32,
@@ -38,6 +85,7 @@ struct Particle {
 #[derive(Default)]
 pub struct Renderer {
     states: HashMap<Uuid, GroupState>,
+    violin_preset: Option<Uuid>,
 }
 
 impl Renderer {
@@ -51,6 +99,12 @@ impl Renderer {
         else {
             return vec![];
         };
+        if self.violin_preset != config.active_preset_id {
+            self.violin_preset = config.active_preset_id;
+            for state in self.states.values_mut() {
+                state.violin_motion = ViolinMotionState::default();
+            }
+        }
         let Some(layout) = config.layouts.iter().find(|l| l.id == layout_id) else {
             return vec![];
         };
@@ -116,6 +170,9 @@ impl Renderer {
             * 5.0)
             .clamp(0.0, 1.0);
         let state = self.states.entry(group_id).or_default();
+        if !matches!(effect, Effect::ViolinMotion { .. }) {
+            state.violin_motion = ViolinMotionState::default();
+        }
         let smoothing = if raw > state.smoothed {
             common.attack
         } else {
@@ -251,6 +308,38 @@ impl Renderer {
                         .collect()
                 }
             }
+            Effect::ViolinSegments { .. } => {
+                let (low, high, note, intensity) = violin_signal(common, snapshot);
+                let mut pixels = vec![Rgbw::default(); len];
+                if let Some(note) = note {
+                    let segment = usize::from(note - low);
+                    let count = usize::from(high - low) + 1;
+                    let position = segment as f32 / (count - 1).max(1) as f32;
+                    let color = color_at_position(common, position, intensity, master);
+                    if len < count {
+                        // Short strips share LEDs between neighboring semitones.
+                        pixels[(position * (len - 1) as f32).round() as usize] = color;
+                    } else {
+                        pixels[segment * len / count..(segment + 1) * len / count].fill(color);
+                    }
+                }
+                pixels
+            }
+            Effect::ViolinMotion { .. } => {
+                let (_, _, note, intensity) = violin_signal(common, snapshot);
+                let motion = &mut state.violin_motion;
+                motion.advance(note, intensity, common, dt);
+                let position = 0.5 + motion.offset;
+                let color = gradient(&common.gradient, position);
+                let center = position * (len - 1) as f32;
+                let radius = (len as f32 * 0.07).max(1.5);
+                (0..len)
+                    .map(|index| {
+                        let glow = (1.0 - (index as f32 - center).abs() / radius).max(0.0);
+                        rgb_to_rgbw(color, common, master * motion.intensity * glow)
+                    })
+                    .collect()
+            }
             Effect::Percussion {
                 target,
                 color_style,
@@ -323,6 +412,15 @@ impl Renderer {
                 note_colors,
                 ..
             } => {
+                let trail = trail.max(0.005);
+                for particle in &mut state.particles {
+                    particle.position += particle.direction * speed.max(0.01) * dt;
+                    particle.age += dt;
+                }
+                state
+                    .particles
+                    .retain(|p| (-trail..=1.0 + trail).contains(&p.position) && p.age < 8.0);
+
                 if *trigger == FlowTrigger::Notes {
                     let notes = match analyzer {
                         NoteAnalyzer::AdaptiveFft => &snapshot.notes,
@@ -331,7 +429,7 @@ impl Renderer {
                     if !notes.is_empty() && snapshot.event_id != state.last_note_event {
                         state.last_note_event = snapshot.event_id;
                         for &note in notes {
-                            spawn_particle(state, *origin, Some(note), 1.0);
+                            spawn_particle(state, *origin, trail, Some(note), 1.0);
                         }
                     }
                 } else if *trigger == FlowTrigger::Beat {
@@ -339,7 +437,7 @@ impl Renderer {
                         let adjusted =
                             (strength * common.sensitivity.max(0.1).sqrt()).clamp(0.0, 1.0);
                         if adjusted >= percussion_threshold(common.sensitivity) {
-                            spawn_particle(state, *origin, None, adjusted);
+                            spawn_particle(state, *origin, trail, None, adjusted);
                         }
                     }
                 } else {
@@ -352,17 +450,10 @@ impl Renderer {
                     };
                     for strength in percussion_events(state, target, snapshot) {
                         if strength >= percussion_threshold(common.sensitivity) {
-                            spawn_particle(state, *origin, None, strength);
+                            spawn_particle(state, *origin, trail, None, strength);
                         }
                     }
                 }
-                for particle in &mut state.particles {
-                    particle.position += particle.direction * speed.max(0.01) * dt;
-                    particle.age += dt;
-                }
-                state
-                    .particles
-                    .retain(|p| (-*trail..=1.0 + *trail).contains(&p.position) && p.age < 8.0);
                 let mut out = vec![Rgbw::default(); len];
                 for (i, pixel) in out.iter_mut().enumerate() {
                     let pos = if len == 1 {
@@ -372,8 +463,8 @@ impl Renderer {
                     };
                     let mut rgb = [0.0f32; 3];
                     for particle in &state.particles {
-                        let strength = (1.0 - (pos - particle.position).abs() / trail.max(0.005))
-                            .clamp(0.0, 1.0);
+                        let strength =
+                            (1.0 - (pos - particle.position).abs() / trail).clamp(0.0, 1.0);
                         let particle_color = particle
                             .note
                             .map(|note| {
@@ -398,10 +489,32 @@ impl Renderer {
     }
 }
 
-fn spawn_particle(state: &mut GroupState, origin: Origin, note: Option<u8>, intensity: f32) {
+fn violin_signal(common: &CommonEffect, snapshot: &AudioSnapshot) -> (u8, u8, Option<u8>, f32) {
+    let low = pitch_midi(common.low_hz).round() as u8;
+    let high = pitch_midi(common.high_hz).round() as u8;
+    let intensity =
+        ((snapshot.level - common.noise_gate) * common.sensitivity * 5.0).clamp(0.0, 1.0);
+    let note = snapshot
+        .violin_note
+        .filter(|note| (low..=high).contains(note) && intensity > 0.0);
+    (
+        low,
+        high,
+        note,
+        if note.is_some() { intensity } else { 0.0 },
+    )
+}
+
+fn spawn_particle(
+    state: &mut GroupState,
+    origin: Origin,
+    trail: f32,
+    note: Option<u8>,
+    intensity: f32,
+) {
     match origin {
         Origin::Right => state.particles.push(Particle {
-            position: 1.0,
+            position: 1.0 + trail,
             direction: -1.0,
             note,
             intensity,
@@ -424,7 +537,7 @@ fn spawn_particle(state: &mut GroupState, origin: Origin, note: Option<u8>, inte
             });
         }
         _ => state.particles.push(Particle {
-            position: 0.0,
+            position: -trail,
             direction: 1.0,
             note,
             intensity,
@@ -607,6 +720,82 @@ fn note_wheel_rgb(note: usize) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn violin_segments_follow_semitones_across_octaves_even_on_short_strips() {
+        let effect = Effect::ViolinSegments {
+            common: CommonEffect {
+                low_hz: 220.0,
+                high_hz: 440.0,
+                gradient: vec![GradientStop {
+                    position: 0.0,
+                    color: [255, 100, 30],
+                }],
+                ..CommonEffect::default()
+            },
+        };
+        let mut renderer = Renderer::default();
+        let group = Uuid::new_v4();
+        for (note, expected_long, expected_short) in [
+            (57, vec![0, 1], vec![0]),
+            (63, vec![12, 13], vec![3]),
+            (69, vec![24, 25], vec![6]),
+            (70, vec![], vec![]),
+        ] {
+            let snapshot = AudioSnapshot {
+                level: 0.25,
+                violin_note: Some(note),
+                ..AudioSnapshot::default()
+            };
+            for (len, expected) in [(26, expected_long), (7, expected_short)] {
+                let lit: Vec<_> = renderer
+                    .render_effect(group, &effect, len, &snapshot, 1.0 / 30.0, 1.0)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, color)| (color != Rgbw::default()).then_some(index))
+                    .collect();
+                assert_eq!(lit, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn violin_motion_recenters_on_held_notes_and_reacts_to_each_interval() {
+        let effect = Effect::ViolinMotion {
+            common: CommonEffect::default(),
+        };
+        let mut renderer = Renderer::default();
+        let group = Uuid::new_v4();
+        let mut render_note = |note, frames| {
+            let snapshot = AudioSnapshot {
+                level: 0.25,
+                violin_note: note,
+                ..AudioSnapshot::default()
+            };
+            (0..frames)
+                .map(|_| renderer.render_effect(group, &effect, 101, &snapshot, 1.0 / 30.0, 1.0))
+                .last()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, pixel)| {
+                    u16::from(pixel.r) + u16::from(pixel.g) + u16::from(pixel.b)
+                })
+                .unwrap()
+                .0
+        };
+
+        assert_eq!(render_note(Some(69), 1), 50);
+        let lower = render_note(Some(67), 4);
+        assert!(lower < 45);
+        let returning = render_note(Some(67), 30);
+        assert!((lower..50).contains(&returning) && returning > lower);
+        assert!(render_note(Some(65), 4) < returning);
+        assert!(render_note(Some(72), 5) > 55);
+        render_note(None, 30);
+        assert_eq!(render_note(Some(76), 1), 50);
+    }
+
     #[test]
     fn white_extraction() {
         let common = CommonEffect {
@@ -856,23 +1045,34 @@ mod tests {
         };
         let mut colors = [[0; 3]; 12];
         colors[9] = [255, 0, 0];
-        let effect = Effect::NoteFlow {
-            common: CommonEffect::default(),
-            origin: Origin::Left,
-            speed: 0.35,
-            trail: 0.2,
-            onset_threshold: 0.25,
-            analyzer: NoteAnalyzer::ColorChord,
-            trigger: FlowTrigger::Notes,
-            beat_division: BeatDivision::Auto,
-            color_style: PercussionColorStyle::Solid,
-            solid_color: [255, 70, 15],
-            note_colors: colors,
-        };
+        for (origin, edge, adjacent) in [(Origin::Left, 0, 1), (Origin::Right, 20, 19)] {
+            let effect = Effect::NoteFlow {
+                common: CommonEffect::default(),
+                origin,
+                speed: 1.0,
+                trail: 0.2,
+                onset_threshold: 0.25,
+                analyzer: NoteAnalyzer::ColorChord,
+                trigger: FlowTrigger::Notes,
+                beat_division: BeatDivision::Auto,
+                color_style: PercussionColorStyle::Solid,
+                solid_color: [255, 70, 15],
+                note_colors: colors,
+            };
+            let mut renderer = Renderer::default();
+            let group = Uuid::new_v4();
 
-        let output =
-            Renderer::default().render_effect(Uuid::new_v4(), &effect, 20, &snapshot, 0.0, 1.0);
-        assert!(output[0].r > 0);
+            let output = renderer.render_effect(group, &effect, 21, &snapshot, 0.025, 1.0);
+            assert_eq!(output, vec![Rgbw::default(); 21]);
+
+            let output = renderer.render_effect(group, &effect, 21, &snapshot, 0.025, 1.0);
+            assert!(output[edge].r > 0);
+            assert_eq!(output.iter().filter(|pixel| pixel.r > 0).count(), 1);
+
+            let later = renderer.render_effect(group, &effect, 21, &snapshot, 0.05, 1.0);
+            assert!(later[edge].r > output[edge].r);
+            assert!(later[adjacent].r > 0);
+        }
     }
 
     #[test]
@@ -987,11 +1187,11 @@ mod tests {
         let mut renderer = Renderer::default();
         let group = Uuid::new_v4();
 
-        let output = renderer.render_effect(group, &effect, 20, &snapshot, 0.0, 1.0);
-        assert!(output[0].g > 0);
+        renderer.render_effect(group, &effect, 20, &snapshot, 0.0, 1.0);
         assert_eq!(renderer.states[&group].particles.len(), 1);
 
-        renderer.render_effect(group, &effect, 20, &snapshot, 0.0, 1.0);
+        let output = renderer.render_effect(group, &effect, 20, &snapshot, 0.1, 1.0);
+        assert!(output[0].g > 0);
         assert_eq!(renderer.states[&group].particles.len(), 1);
     }
 
@@ -1016,8 +1216,10 @@ mod tests {
             note_colors: [[0; 3]; 12],
         };
 
-        let output =
-            Renderer::default().render_effect(Uuid::new_v4(), &effect, 20, &snapshot, 0.0, 1.0);
+        let mut renderer = Renderer::default();
+        let group = Uuid::new_v4();
+        renderer.render_effect(group, &effect, 20, &snapshot, 0.0, 1.0);
+        let output = renderer.render_effect(group, &effect, 20, &snapshot, 0.1, 1.0);
         assert!(output[0].g > 0);
         assert_eq!(output[0].r, 0);
     }
