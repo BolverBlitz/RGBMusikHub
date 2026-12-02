@@ -429,7 +429,7 @@ impl Renderer {
                     if !notes.is_empty() && snapshot.event_id != state.last_note_event {
                         state.last_note_event = snapshot.event_id;
                         for &note in notes {
-                            spawn_particle(state, *origin, trail, Some(note), 1.0);
+                            spawn_particle(state, *origin, Some(note), 1.0);
                         }
                     }
                 } else if *trigger == FlowTrigger::Beat {
@@ -437,7 +437,7 @@ impl Renderer {
                         let adjusted =
                             (strength * common.sensitivity.max(0.1).sqrt()).clamp(0.0, 1.0);
                         if adjusted >= percussion_threshold(common.sensitivity) {
-                            spawn_particle(state, *origin, trail, None, adjusted);
+                            spawn_particle(state, *origin, None, adjusted);
                         }
                     }
                 } else {
@@ -450,12 +450,14 @@ impl Renderer {
                     };
                     for strength in percussion_events(state, target, snapshot) {
                         if strength >= percussion_threshold(common.sensitivity) {
-                            spawn_particle(state, *origin, trail, None, strength);
+                            spawn_particle(state, *origin, None, strength);
                         }
                     }
                 }
                 let mut out = vec![Rgbw::default(); len];
+                let led_width = 1.0 / len as f32;
                 for (i, pixel) in out.iter_mut().enumerate() {
+                    let led_center = (i as f32 + 0.5) * led_width;
                     let pos = if len == 1 {
                         0.5
                     } else {
@@ -463,8 +465,11 @@ impl Renderer {
                     };
                     let mut rgb = [0.0f32; 3];
                     for particle in &state.particles {
-                        let strength =
-                            (1.0 - (pos - particle.position).abs() / trail).clamp(0.0, 1.0);
+                        let distance_behind = (particle.position - led_center) * particle.direction;
+                        // Ramp up from the LED's near edge to its center as the head enters it.
+                        let head = (1.0 + 2.0 * distance_behind / led_width).clamp(0.0, 1.0);
+                        let tail = (1.0 - distance_behind.max(0.0) / trail).max(0.0);
+                        let strength = head * tail;
                         let particle_color = particle
                             .note
                             .map(|note| {
@@ -505,16 +510,10 @@ fn violin_signal(common: &CommonEffect, snapshot: &AudioSnapshot) -> (u8, u8, Op
     )
 }
 
-fn spawn_particle(
-    state: &mut GroupState,
-    origin: Origin,
-    trail: f32,
-    note: Option<u8>,
-    intensity: f32,
-) {
+fn spawn_particle(state: &mut GroupState, origin: Origin, note: Option<u8>, intensity: f32) {
     match origin {
         Origin::Right => state.particles.push(Particle {
-            position: 1.0 + trail,
+            position: 1.0,
             direction: -1.0,
             note,
             intensity,
@@ -537,7 +536,7 @@ fn spawn_particle(
             });
         }
         _ => state.particles.push(Particle {
-            position: -trail,
+            position: 0.0,
             direction: 1.0,
             note,
             intensity,
@@ -1037,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn noteflow_can_use_colorchord_note_events() {
+    fn noteflow_colorchord_notes_enter_with_tails_behind_them() {
         let snapshot = AudioSnapshot {
             colorchord_notes: vec![9],
             event_id: 1,
@@ -1065,13 +1064,15 @@ mod tests {
             let output = renderer.render_effect(group, &effect, 21, &snapshot, 0.025, 1.0);
             assert_eq!(output, vec![Rgbw::default(); 21]);
 
-            let output = renderer.render_effect(group, &effect, 21, &snapshot, 0.025, 1.0);
+            let output = renderer.render_effect(group, &effect, 21, &snapshot, 0.01, 1.0);
             assert!(output[edge].r > 0);
             assert_eq!(output.iter().filter(|pixel| pixel.r > 0).count(), 1);
 
-            let later = renderer.render_effect(group, &effect, 21, &snapshot, 0.05, 1.0);
+            let later =
+                renderer.render_effect(group, &effect, 21, &snapshot, 1.5 / 21.0 - 0.01, 1.0);
             assert!(later[edge].r > output[edge].r);
-            assert!(later[adjacent].r > 0);
+            assert!(later[adjacent].r > later[edge].r);
+            assert_eq!(later.iter().filter(|pixel| pixel.r > 0).count(), 2);
         }
     }
 
